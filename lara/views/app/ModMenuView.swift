@@ -1,0 +1,384 @@
+import SwiftUI
+import Foundation
+
+struct ModPatch: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var name: String
+    var module: String = "main"
+    var offset: String
+    var type: String = "u32"
+    var onValue: String
+    var offValue: String = ""
+}
+
+final class ModMenuStore: ObservableObject {
+    static let shared = ModMenuStore()
+
+    private let defaultsKey = "projectCheat.modMenu.v1"
+
+    @Published var mods: [ModPatch] = [] {
+        didSet { save() }
+    }
+    @Published var enabled: Set<UUID> = []
+    var originals: [String: [UInt8]] = [:]
+    private var lastProc: UInt64 = 0
+
+    private init() {
+        if let data = UserDefaults.standard.data(forKey: defaultsKey),
+           let decoded = try? JSONDecoder().decode([ModPatch].self, from: data) {
+            mods = decoded
+        }
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(mods) {
+            UserDefaults.standard.set(data, forKey: defaultsKey)
+        }
+    }
+
+    // Original bytes belong to one process image. A respawned game invalidates
+    // both captured originals and toggle state.
+    func syncRuntime(proc: UInt64) {
+        guard lastProc != proc else { return }
+        lastProc = proc
+        originals.removeAll()
+        if !enabled.isEmpty { enabled = [] }
+    }
+}
+
+struct ModMenuView: View {
+    let pid: Int32
+    let expectedProc: UInt64
+    @Binding var log: String
+
+    @ObservedObject private var store = ModMenuStore.shared
+    @State private var isBusy = false
+    @State private var showAdd = false
+    @State private var name = ""
+    @State private var module = "main"
+    @State private var offset = "0x0"
+    @State private var type = "u32"
+    @State private var onValue = "0x1"
+    @State private var offValue = ""
+
+    private let types = ["u8", "u16", "u32", "u64", "f32", "f64"]
+
+    var body: some View {
+        GroupBox(label: Label("Mod Menu", systemImage: "slider.horizontal.3")) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Aktif setelah anogs bypass. Offset relatif ke base module; toggle ON menulis value, toggle OFF mengembalikan byte asli.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                if store.mods.isEmpty {
+                    Text("Belum ada mod. Tambah patch dari offset binary game.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                } else {
+                    ForEach(store.mods) { mod in
+                        HStack(alignment: .top, spacing: 8) {
+                            Toggle(isOn: toggleBinding(for: mod)) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(mod.name)
+                                    Text("\(mod.module) @ \(mod.offset) • \(mod.type) = \(mod.onValue)")
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                            .disabled(isBusy)
+
+                            if !store.enabled.contains(mod.id) {
+                                Button(role: .destructive) {
+                                    store.mods.removeAll { $0.id == mod.id }
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(isBusy)
+                            }
+                        }
+                    }
+                }
+
+                Button {
+                    showAdd.toggle()
+                } label: {
+                    Label(showAdd ? "Tutup Form" : "Tambah Mod", systemImage: showAdd ? "xmark" : "plus")
+                }
+                .buttonStyle(.bordered)
+                .disabled(isBusy)
+
+                if showAdd {
+                    VStack(alignment: .leading, spacing: 8) {
+                        TextField("Nama mod (contoh: Infinite HP)", text: $name)
+                            .textFieldStyle(.roundedBorder)
+                        Picker("Module", selection: $module) {
+                            Text("Main (MHMobile-IOS-Shipping)").tag("main")
+                            Text("Anogs").tag("anogs")
+                        }
+                        .pickerStyle(.menu)
+                        TextField("Offset hex (contoh: 0x1A2B3C)", text: $offset)
+                            .textFieldStyle(.roundedBorder)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        Picker("Type", selection: $type) {
+                            ForEach(types, id: \.self) { Text($0).tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+                        TextField(type == "f32" || type == "f64" ? "Nilai ON (contoh: 9999.0)" : "Nilai ON (contoh: 0x3F800000 atau 100)",
+                                  text: $onValue)
+                            .textFieldStyle(.roundedBorder)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        TextField("Nilai OFF opsional (kosong = restore byte asli)", text: $offValue)
+                            .textFieldStyle(.roundedBorder)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        Button("Simpan Mod", action: addMod)
+                            .buttonStyle(.borderedProminent)
+                            .disabled(isBusy)
+                    }
+                    .padding(.top, 4)
+                }
+            }
+            .padding(.vertical, 4)
+        }
+        .onAppear { store.syncRuntime(proc: expectedProc) }
+        .onChange(of: expectedProc) { newProc in
+            store.syncRuntime(proc: newProc)
+        }
+    }
+
+    private func toggleBinding(for mod: ModPatch) -> Binding<Bool> {
+        Binding(
+            get: { store.enabled.contains(mod.id) },
+            set: { newValue in setEnabled(mod, newValue) }
+        )
+    }
+
+    private func addMod() {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            appendLog("mod: nama mod wajib diisi")
+            return
+        }
+        guard let off = Self.parseOffset(offset), Self.typeWidth(type) != nil else {
+            appendLog("mod: offset tidak valid (pakai hex, contoh 0x1234)")
+            return
+        }
+        guard Self.encodeValue(onValue, type: type) != nil else {
+            appendLog("mod: nilai ON tidak valid untuk tipe \(type)")
+            return
+        }
+        let trimmedOff = offValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedOff.isEmpty && Self.encodeValue(trimmedOff, type: type) == nil {
+            appendLog("mod: nilai OFF tidak valid untuk tipe \(type)")
+            return
+        }
+
+        store.mods.append(ModPatch(
+            name: trimmedName,
+            module: module,
+            offset: "0x" + String(off, radix: 16),
+            type: type,
+            onValue: onValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            offValue: trimmedOff
+        ))
+        name = ""
+        offset = "0x0"
+        onValue = "0x1"
+        offValue = ""
+        showAdd = false
+        appendLog("mod: '\(trimmedName)' ditambahkan")
+    }
+
+    private func setEnabled(_ patch: ModPatch, _ on: Bool) {
+        guard !isBusy else { return }
+        guard let off = Self.parseOffset(patch.offset),
+              let width = Self.typeWidth(patch.type) else {
+            appendLog("mod: definisi '\(patch.name)' tidak valid")
+            return
+        }
+        guard let onBytes = Self.encodeValue(patch.onValue, type: patch.type),
+              onBytes.count == width else {
+            appendLog("mod: nilai ON '\(patch.name)' tidak valid")
+            return
+        }
+
+        let trimmedOff = patch.offValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        var offBytes: [UInt8]?
+        if !on {
+            if !trimmedOff.isEmpty {
+                guard let parsed = Self.encodeValue(trimmedOff, type: patch.type),
+                      parsed.count == width else {
+                    appendLog("mod: nilai OFF '\(patch.name)' tidak valid")
+                    return
+                }
+                offBytes = parsed
+            }
+        }
+
+        let key = originalKey(pid: pid, patch: patch)
+        let storedOriginal = store.originals[key]
+        if !on && offBytes == nil && storedOriginal == nil {
+            appendLog("mod: original bytes '\(patch.name)' tidak tersedia; re-attach lalu toggle ON lagi")
+            return
+        }
+
+        let targetPid = pid
+        let expected = expectedProc
+        let moduleName = patch.module == "anogs" ? "anogs" : "MHMobile-IOS-Shipping"
+        let bytesToWrite = on ? onBytes : (offBytes ?? storedOriginal!)
+        let patchName = patch.name
+        let patchId = patch.id
+
+        isBusy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            var target = pa_target_t()
+            let rcAttach = pa_attach_by_pid(targetPid, &target)
+            guard rcAttach == 0 else {
+                self.finish("mod '\(patchName)': attach failed rc=\(rcAttach)")
+                return
+            }
+            guard target.proc == expected else {
+                self.finish("mod '\(patchName)': target pid/proc berubah; re-attach")
+                return
+            }
+
+            var base: UInt64 = 0
+            var size: UInt64 = 0
+            let rcFind = moduleName.withCString { cname in
+                pr_find_image_base(&target, cname, &base, &size)
+            }
+            guard rcFind == 0, base != 0 else {
+                self.finish("mod '\(patchName)': module \(moduleName) tidak ditemukan rc=\(rcFind)")
+                return
+            }
+            guard off <= UInt64.max - UInt64(width),
+                  off + UInt64(width) <= size,
+                  base <= UInt64.max - off else {
+                self.finish("mod '\(patchName)': offset 0x\(String(off, radix: 16)) di luar image (size=0x\(String(size, radix: 16)))")
+                return
+            }
+            let addr = base + off
+
+            var original = [UInt8]()
+            if on {
+                original = [UInt8](repeating: 0, count: width)
+                let rcRead = original.withUnsafeMutableBytes { raw in
+                    pr_read_buf(&target, addr, raw.baseAddress!, raw.count)
+                }
+                guard rcRead == 0 else {
+                    self.finish("mod '\(patchName)': gagal baca original @0x\(String(addr, radix: 16)) rc=\(rcRead)")
+                    return
+                }
+            }
+
+            let rcWrite = bytesToWrite.withUnsafeBytes { raw in
+                pr_write_buf(&target, addr, raw.baseAddress!, raw.count)
+            }
+            self.finishWrite(
+                patchId: patchId,
+                key: key,
+                name: patchName,
+                on: on,
+                addr: addr,
+                bytes: bytesToWrite,
+                original: original,
+                rc: rcWrite
+            )
+        }
+    }
+
+    private func finishWrite(patchId: UUID, key: String, name: String, on: Bool,
+                             addr: UInt64, bytes: [UInt8], original: [UInt8], rc: Int32) {
+        let hex = bytes.map { String(format: "%02X", $0) }.joined()
+        DispatchQueue.main.async {
+            self.isBusy = false
+            if rc == 0 {
+                if on {
+                    self.store.originals[key] = original
+                    var next = self.store.enabled
+                    next.insert(patchId)
+                    self.store.enabled = next
+                } else {
+                    self.store.originals.removeValue(forKey: key)
+                    var next = self.store.enabled
+                    next.remove(patchId)
+                    self.store.enabled = next
+                }
+                self.appendLog("mod '\(name)' \(on ? "ON" : "OFF") @0x\(String(addr, radix: 16)) [\(hex)] OK")
+            } else {
+                self.appendLog("mod '\(name)' gagal write @0x\(String(addr, radix: 16)) rc=\(rc)")
+            }
+        }
+    }
+
+    private func finish(_ message: String) {
+        DispatchQueue.main.async {
+            self.isBusy = false
+            self.appendLog(message)
+        }
+    }
+
+    private func appendLog(_ s: String) {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        let ts = formatter.string(from: Date())
+        log += "[\(ts)] \(s)\n"
+    }
+
+    private func originalKey(pid: Int32, patch: ModPatch) -> String {
+        "\(pid)-\(expectedProc)-\(patch.id.uuidString)"
+    }
+
+    private static func parseOffset(_ text: String) -> UInt64? {
+        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        if s.hasPrefix("0x") || s.hasPrefix("0X") { s.removeFirst(2) }
+        guard !s.isEmpty else { return nil }
+        return UInt64(s, radix: 16)
+    }
+
+    private static func typeWidth(_ type: String) -> Int? {
+        switch type {
+        case "u8": return 1
+        case "u16": return 2
+        case "u32", "f32": return 4
+        case "u64", "f64": return 8
+        default: return nil
+        }
+    }
+
+    private static func parseInteger(_ text: String) -> UInt64? {
+        let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        if s.hasPrefix("-") {
+            guard let value = Int64(s) else { return nil }
+            return UInt64(bitPattern: value)
+        }
+        if s.hasPrefix("0x") || s.hasPrefix("0X") {
+            return UInt64(s.dropFirst(2), radix: 16)
+        }
+        return UInt64(s, radix: 10)
+    }
+
+    private static func encodeValue(_ text: String, type: String) -> [UInt8]? {
+        let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let width = typeWidth(type), !s.isEmpty else { return nil }
+        switch type {
+        case "f32":
+            guard let value = Float(s) else { return nil }
+            var bits = value.bitPattern.littleEndian
+            return withUnsafeBytes(of: &bits) { Array($0) }
+        case "f64":
+            guard let value = Double(s) else { return nil }
+            var bits = value.bitPattern.littleEndian
+            return withUnsafeBytes(of: &bits) { Array($0) }
+        default:
+            guard let value = parseInteger(s) else { return nil }
+            var le = value.littleEndian
+            return withUnsafeBytes(of: &le) { Array($0.prefix(width)) }
+        }
+    }
+}

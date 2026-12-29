@@ -65,6 +65,10 @@ struct RuntimePatcherView: View {
                     }
                 }
 
+                if patchedAnogs {
+                    ModMenuView(pid: targetPid, expectedProc: attachedProc, log: $log)
+                }
+
                 GroupBox(label: Label("Test", systemImage: "testtube.2")) {
                     VStack(alignment: .leading, spacing: 8) {
                         Button(action: testReadImage) {
