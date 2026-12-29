@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import re, struct, sys
 
-DEFAULT = [0x880dec0, 0x880df08]
+DEFAULT = [0x48f4438, 0x48f7ef8, 0x880dfc8]
 
 def main():
     if len(sys.argv) < 2:
