@@ -315,7 +315,11 @@ struct ModMenuView: View {
             var target = pa_target_t()
             let rcAttach = pa_attach_by_pid(targetPid, &target)
             guard rcAttach == 0 else {
-                self.finish("mod '\(patchName)': attach failed rc=\(rcAttach)")
+                if rcAttach == -3 {
+                    self.finish("mod '\(patchName)': PID \(targetPid) sudah tidak ada (game restart/tertutup). Tekan Attach lalu Patch Anogs lagi.")
+                } else {
+                    self.finish("mod '\(patchName)': attach failed rc=\(rcAttach)")
+                }
                 return
             }
             guard target.proc == expected else {
@@ -355,6 +359,14 @@ struct ModMenuView: View {
             let rcWrite = bytesToWrite.withUnsafeBytes { raw in
                 pr_write_buf(&target, addr, raw.baseAddress!, raw.count)
             }
+            var readback = [UInt8]()
+            if rcWrite == 0 {
+                var check = [UInt8](repeating: 0, count: width)
+                let rcCheck = check.withUnsafeMutableBytes { raw in
+                    pr_read_buf(&target, addr, raw.baseAddress!, raw.count)
+                }
+                if rcCheck == 0 { readback = check }
+            }
             self.finishWrite(
                 patchId: patchId,
                 key: key,
@@ -363,14 +375,19 @@ struct ModMenuView: View {
                 addr: addr,
                 bytes: bytesToWrite,
                 original: original,
+                readback: readback,
                 rc: rcWrite
             )
         }
     }
 
     private func finishWrite(patchId: UUID, key: String, name: String, on: Bool,
-                             addr: UInt64, bytes: [UInt8], original: [UInt8], rc: Int32) {
+                             addr: UInt64, bytes: [UInt8], original: [UInt8],
+                             readback: [UInt8], rc: Int32) {
         let hex = bytes.map { String(format: "%02X", $0) }.joined()
+        let originalHex = original.map { String(format: "%02X", $0) }.joined()
+        let readbackHex = readback.map { String(format: "%02X", $0) }.joined()
+        let verified = !readback.isEmpty && readback == bytes
         DispatchQueue.main.async {
             self.isBusy = false
             if rc == 0 {
@@ -385,7 +402,12 @@ struct ModMenuView: View {
                     next.remove(patchId)
                     self.store.enabled = next
                 }
-                self.appendLog("mod '\(name)' \(on ? "ON" : "OFF") @0x\(String(addr, radix: 16)) [\(hex)] OK")
+                var msg = "mod '\(name)' \(on ? "ON" : "OFF") @0x\(String(addr, radix: 16)) [\(hex)] OK"
+                if on { msg += " orig=[\(originalHex)]" }
+                if !readbackHex.isEmpty {
+                    msg += " verify=[\(readbackHex)] \(verified ? "MATCH" : "MISMATCH")"
+                }
+                self.appendLog(msg)
             } else {
                 self.appendLog("mod '\(name)' gagal write @0x\(String(addr, radix: 16)) rc=\(rc)")
             }
