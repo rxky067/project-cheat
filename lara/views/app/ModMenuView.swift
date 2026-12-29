@@ -63,6 +63,7 @@ struct ModMenuView: View {
     let pid: Int32
     let expectedProc: UInt64
     @Binding var log: String
+    let onTargetLost: () -> Void
 
     @ObservedObject private var store = ModMenuStore.shared
     @State private var isBusy = false
@@ -316,14 +317,14 @@ struct ModMenuView: View {
             let rcAttach = pa_attach_by_pid(targetPid, &target)
             guard rcAttach == 0 else {
                 if rcAttach == -3 {
-                    self.finish("mod '\(patchName)': PID \(targetPid) sudah tidak ada (game restart/tertutup). Tekan Attach lalu Patch Anogs lagi.")
+                    self.targetLost("mod '\(patchName)': PID \(targetPid) sudah tidak ada (game restart/tertutup). Tekan Attach lalu Patch Anogs lagi.")
                 } else {
                     self.finish("mod '\(patchName)': attach failed rc=\(rcAttach)")
                 }
                 return
             }
             guard target.proc == expected else {
-                self.finish("mod '\(patchName)': target pid/proc berubah; re-attach")
+                self.targetLost("mod '\(patchName)': target pid/proc berubah (game restart); tekan Attach lalu Patch Anogs lagi")
                 return
             }
 
@@ -425,6 +426,14 @@ struct ModMenuView: View {
     private func finish(_ message: String) {
         DispatchQueue.main.async {
             self.isBusy = false
+            self.appendLog(message)
+        }
+    }
+
+    private func targetLost(_ message: String) {
+        DispatchQueue.main.async {
+            self.isBusy = false
+            self.onTargetLost()
             self.appendLog(message)
         }
     }

@@ -66,7 +66,12 @@ struct RuntimePatcherView: View {
                 }
 
                 if patchedAnogs {
-                    ModMenuView(pid: targetPid, expectedProc: attachedProc, log: $log)
+                    ModMenuView(pid: targetPid, expectedProc: attachedProc, log: $log) {
+                        self.attached = false
+                        self.targetPid = 0
+                        self.attachedProc = 0
+                        self.patchedAnogs = false
+                    }
                 }
 
                 GroupBox(label: Label("Test", systemImage: "testtube.2")) {
@@ -140,7 +145,11 @@ struct RuntimePatcherView: View {
                     self.attachedProc = 0
                     self.attached = false
                     self.patchedAnogs = false
-                    self.appendLog("attach FAILED rc=\(rc)")
+                    if rc == -3 {
+                        self.appendLog("attach FAILED rc=-3: proses '\(name)' tidak ditemukan (buka game dulu)")
+                    } else {
+                        self.appendLog("attach FAILED rc=\(rc)")
+                    }
                 }
             }
         }
@@ -167,7 +176,11 @@ struct RuntimePatcherView: View {
                     self.attached = false
                     self.attachedProc = 0
                     self.patchedAnogs = false
-                    self.appendLog("attach game FAILED rc=\(rc)")
+                    if rc == -5 {
+                        self.appendLog("attach game FAILED rc=-5: process game tidak ditemukan (buka game dulu)")
+                    } else {
+                        self.appendLog("attach game FAILED rc=\(rc)")
+                    }
                 }
             }
         }
@@ -186,7 +199,16 @@ struct RuntimePatcherView: View {
             guard rcAttach == 0 else {
                 DispatchQueue.main.async {
                     self.isBusy = false
-                    self.appendLog("patch: attach failed pid=\(pid) rc=\(rcAttach)")
+                    if rcAttach == -3 {
+                        // PID hilang: jangan biarkan UI tetap mengaku attached.
+                        self.attached = false
+                        self.targetPid = 0
+                        self.attachedProc = 0
+                        self.patchedAnogs = false
+                        self.appendLog("patch: PID \(pid) sudah tidak ada (game restart/tertutup); tekan Attach lalu Patch Anogs lagi")
+                    } else {
+                        self.appendLog("patch: attach failed pid=\(pid) rc=\(rcAttach)")
+                    }
                 }
                 return
             }
@@ -197,7 +219,7 @@ struct RuntimePatcherView: View {
                     self.targetPid = 0
                     self.attachedProc = 0
                     self.patchedAnogs = false
-                    self.appendLog("patch: target pid/proc changed (pid=\(pid)); please re-attach")
+                    self.appendLog("patch: target pid/proc berubah (pid=\(pid)); tekan Attach lalu Patch Anogs lagi")
                 }
                 return
             }
@@ -257,7 +279,15 @@ struct RuntimePatcherView: View {
             guard rcAttach == 0 else {
                 DispatchQueue.main.async {
                     self.isBusy = false
-                    self.appendLog("test: attach failed pid=\(pid) rc=\(rcAttach)")
+                    if rcAttach == -3 {
+                        self.attached = false
+                        self.targetPid = 0
+                        self.attachedProc = 0
+                        self.patchedAnogs = false
+                        self.appendLog("test: PID \(pid) sudah tidak ada (game restart/tertutup); tekan Attach lalu Patch Anogs lagi")
+                    } else {
+                        self.appendLog("test: attach failed pid=\(pid) rc=\(rcAttach)")
+                    }
                 }
                 return
             }
@@ -268,7 +298,7 @@ struct RuntimePatcherView: View {
                     self.targetPid = 0
                     self.attachedProc = 0
                     self.patchedAnogs = false
-                    self.appendLog("test: target pid/proc changed (pid=\(pid)); please re-attach")
+                    self.appendLog("test: target pid/proc berubah (pid=\(pid)); tekan Attach lalu Patch Anogs lagi")
                 }
                 return
             }
