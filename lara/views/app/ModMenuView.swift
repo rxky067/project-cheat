@@ -79,13 +79,13 @@ struct ModMenuView: View {
     private let presets: [ModPreset] = [
         ModPreset(
             id: "no-hp-loss",
-            title: "No HP Loss (eksperimen)",
-            detail: "0x48F7BE8: b.eq -> b ke jalur invincible TakeHealthDamage.",
+            title: "No HP Loss (damage jadi 0)",
+            detail: "0x48F7BF0: fcvt s12,d0 -> fmov s12,wzr. Damage 0, jalur kode normal, tidak crash.",
             name: "No HP Loss",
             module: "main",
-            offset: "0x48F7BE8",
+            offset: "0x48F7BF0",
             type: "u32",
-            onValue: "0x14000093",
+            onValue: "0x1E2703EC",
             offValue: ""
         ),
         ModPreset(
@@ -452,8 +452,8 @@ struct ModMenuView: View {
     private static func expectedOriginal(module: String, offset: UInt64,
                                          type: String, onValue: String) -> [UInt8]? {
         let value = onValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if module == "main" && type == "u32" && offset == 0x48F7BE8 && value == "0x14000093" {
-            return [0x60, 0x12, 0x00, 0x54]
+        if module == "main" && type == "u32" && offset == 0x48F7BF0 && value == "0x1e2703ec" {
+            return [0x0C, 0x40, 0x62, 0x1E]
         }
         if module == "main" && type == "u32" && offset == 0x880DFC8 && value == "0xd65f03c0" {
             return [0xFF, 0x03, 0x01, 0xD1]
