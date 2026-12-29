@@ -6,6 +6,7 @@ struct RuntimePatcherView: View {
     @State private var attachedProc: UInt64 = 0
     @State private var attached: Bool = false
     @State private var patchedAnogs: Bool = false
+    @State private var anogsMode: Int = 0
     @State private var log: String = ""
     @State private var isBusy: Bool = false
 
@@ -49,8 +50,17 @@ struct RuntimePatcherView: View {
 
                 GroupBox(label: Label("Anogs 1.1.6", systemImage: "shield.slash")) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Patch ret di _AnoSDKInit, _AnoSDKIoctl, _AnoSDKGetReportData.")
+                        Text("Patch return value _AnoSDKInit / _AnoSDKIoctl / _AnoSDKGetReportData (RET polos bikin game keluar).")
                             .font(.caption).foregroundColor(.secondary)
+                        Picker("Mode patch", selection: $anogsMode) {
+                            Text("Semua return 0").tag(0)
+                            Text("Init=1, lain=0").tag(1)
+                            Text("Semua return 1").tag(2)
+                            Text("GetReport+Ioctl=0 (Init asli)").tag(3)
+                            Text("Ioctl=0 saja").tag(4)
+                        }
+                        .pickerStyle(.menu)
+                        .disabled(isBusy)
                         Button(action: patchAnogs) {
                             Label("Patch Anogs (1.1.6)", systemImage: "wrench.and.screwdriver")
                         }
@@ -190,9 +200,10 @@ struct RuntimePatcherView: View {
         guard !isBusy, attached, targetPid > 0, attachedProc != 0 else { return }
         let pid = targetPid
         let expectedProc = attachedProc
+        let mode = anogsMode
         isBusy = true
         patchedAnogs = false
-        appendLog("patching anogs 1.1.6 …")
+        appendLog("patching anogs 1.1.6 mode=\(mode) …")
         DispatchQueue.global(qos: .userInitiated).async {
             var target = pa_target_t()
             let rcAttach = pa_attach_by_pid(pid, &target)
@@ -236,14 +247,16 @@ struct RuntimePatcherView: View {
             }
 
             let rInit = UInt64(ANO_116_INIT)
-            let rIoctl = UInt64(ANO_116_IOCTL)
             let rReport = UInt64(ANO_116_GET_REPORT)
+            // _AnoSDKIoctl is only a 4-byte thunk (b 0x28443c), so patch the
+            // real implementation entry to fit "mov w0,#0; ret" (8 bytes).
+            let rIoctlReal = UInt64(ANO_116_IOCTL_REAL)
 
-            func inBounds(_ off: UInt64) -> Bool {
-                guard off <= size, (size - off) >= 4 else { return false }
+            func inBounds8(_ off: UInt64) -> Bool {
+                guard off <= size, (size - off) >= 8 else { return false }
                 return base <= UInt64.max - off
             }
-            guard inBounds(rInit), inBounds(rIoctl), inBounds(rReport) else {
+            guard inBounds8(rInit), inBounds8(rIoctlReal), inBounds8(rReport) else {
                 DispatchQueue.main.async {
                     self.isBusy = false
                     self.appendLog("patch: offset out of bounds (base=0x\(String(base, radix: 16)) size=0x\(String(size, radix: 16)))")
@@ -251,15 +264,34 @@ struct RuntimePatcherView: View {
                 return
             }
 
-            let rc1 = pe_patch_ret(&target, base + rInit)
-            let rc2 = pe_patch_ret(&target, base + rIoctl)
-            let rc3 = pe_patch_ret(&target, base + rReport)
+            var rcInit: Int32 = 0
+            var rcIoctl: Int32 = 0
+            var rcReport: Int32 = 0
+            switch mode {
+            case 0:
+                rcInit = pe_patch_mov0_ret(&target, base + rInit)
+                rcIoctl = pe_patch_mov0_ret(&target, base + rIoctlReal)
+                rcReport = pe_patch_mov0_ret(&target, base + rReport)
+            case 1:
+                rcInit = pe_patch_mov1_ret(&target, base + rInit)
+                rcIoctl = pe_patch_mov0_ret(&target, base + rIoctlReal)
+                rcReport = pe_patch_mov0_ret(&target, base + rReport)
+            case 2:
+                rcInit = pe_patch_mov1_ret(&target, base + rInit)
+                rcIoctl = pe_patch_mov1_ret(&target, base + rIoctlReal)
+                rcReport = pe_patch_mov1_ret(&target, base + rReport)
+            case 3:
+                rcIoctl = pe_patch_mov0_ret(&target, base + rIoctlReal)
+                rcReport = pe_patch_mov0_ret(&target, base + rReport)
+            default:
+                rcIoctl = pe_patch_mov0_ret(&target, base + rIoctlReal)
+            }
 
             DispatchQueue.main.async {
                 self.isBusy = false
-                self.patchedAnogs = (rc1 == 0 && rc2 == 0 && rc3 == 0)
-                self.appendLog("anogs base=0x\(String(base, radix: 16)) size=0x\(String(size, radix: 16))")
-                self.appendLog("patch rc: init=\(rc1) ioctl=\(rc2) report=\(rc3)")
+                self.patchedAnogs = (rcInit == 0 && rcIoctl == 0 && rcReport == 0)
+                self.appendLog("anogs base=0x\(String(base, radix: 16)) size=0x\(String(size, radix: 16)) mode=\(mode)")
+                self.appendLog("patch rc: init=\(rcInit) ioctl=\(rcIoctl) report=\(rcReport)")
                 if self.patchedAnogs {
                     self.appendLog("anogs patched OK ✓")
                 }
