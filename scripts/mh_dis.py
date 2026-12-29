@@ -13,9 +13,9 @@ def main():
         print("capstone belum ada:", e)
         return 2
     md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
-    before = 0x400
-    after = 0x140
-    max_ins = 260
+    before = 0x700
+    after = 0x180
+    max_ins = 420
     with open(path, "rb") as f:
         for off in offs:
             start = max(0, off - before)
@@ -24,22 +24,29 @@ def main():
             code = f.read(end - start)
             insns = list(md.disasm(code, 0x100000000 + start))
             hit_va = 0x100000000 + off
-            # find hit index
-            hi = 0
+            hi = len(insns) // 2
             for k, ins in enumerate(insns):
                 if abs(ins.address - hit_va) <= 8:
                     hi = k
                     break
-            # find last prologue before hit
-            pi = max(0, hi - int(len(insns) * 0.8))
+            # prefer stack allocation (sub sp, sp or pre-index stp) before hit
+            pi = None
             for k in range(hi - 1, -1, -1):
                 ins = insns[k]
-                if ins.mnemonic in ("stp", "str") and "x29, x30" in ins.op_str:
+                if ins.mnemonic == "sub" and "sp, sp, #" in ins.op_str:
                     pi = k
                     break
-                if ins.mnemonic in ("stp", "sub") and "sp, sp" in ins.op_str and k < hi - 3:
+                if ins.mnemonic in ("stp", "str") and "[sp, #-" in ins.op_str:
                     pi = k
                     break
+            if pi is None:
+                for k in range(hi - 1, -1, -1):
+                    ins = insns[k]
+                    if ins.mnemonic in ("stp", "str") and "x29, x30" in ins.op_str:
+                        pi = k
+                        break
+            if pi is None:
+                pi = max(0, hi - 20)
             print("=== disasm around file=%#x va=%#x (start=%#x) ===" % (off, hit_va, insns[pi].address if insns else 0))
             count = 0
             for ins in insns[pi:]:
