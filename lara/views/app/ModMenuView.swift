@@ -12,6 +12,18 @@ struct ModPatch: Identifiable, Codable, Equatable {
     var offValue: String = ""
 }
 
+struct ModPreset: Identifiable {
+    let id: String
+    let title: String
+    let detail: String
+    let name: String
+    let module: String
+    let offset: String
+    let type: String
+    let onValue: String
+    let offValue: String
+}
+
 final class ModMenuStore: ObservableObject {
     static let shared = ModMenuStore()
 
@@ -63,6 +75,30 @@ struct ModMenuView: View {
     @State private var offValue = ""
 
     private let types = ["u8", "u16", "u32", "u64", "f32", "f64"]
+    private let presets: [ModPreset] = [
+        ModPreset(
+            id: "no-hp-loss",
+            title: "No HP Loss (eksperimen)",
+            detail: "0x48F7BE8: b.eq -> b ke jalur invincible TakeHealthDamage.",
+            name: "No HP Loss",
+            module: "main",
+            offset: "0x48F7BE8",
+            type: "u32",
+            onValue: "0x14000093",
+            offValue: ""
+        ),
+        ModPreset(
+            id: "no-damage-stamina",
+            title: "No Damage Stamina",
+            detail: "0x880DFC8: ret di pengurang CurStamina saat menerima damage.",
+            name: "No Damage Stamina",
+            module: "main",
+            offset: "0x880DFC8",
+            type: "u32",
+            onValue: "0xD65F03C0",
+            offValue: ""
+        )
+    ]
 
     var body: some View {
         GroupBox(label: Label("Mod Menu", systemImage: "slider.horizontal.3")) {
@@ -98,6 +134,27 @@ struct ModMenuView: View {
                                 .disabled(isBusy)
                             }
                         }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Preset 1.1.6")
+                        .font(.caption).bold()
+                    ForEach(presets) { preset in
+                        Button {
+                            addPreset(preset)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(preset.title)
+                                    .font(.caption)
+                                Text(preset.detail)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isBusy)
                     }
                 }
 
@@ -155,6 +212,26 @@ struct ModMenuView: View {
             get: { store.enabled.contains(mod.id) },
             set: { newValue in setEnabled(mod, newValue) }
         )
+    }
+
+    private func addPreset(_ preset: ModPreset) {
+        let exists = store.mods.contains {
+            $0.module == preset.module && $0.offset.lowercased() == preset.offset.lowercased() &&
+            $0.type == preset.type && $0.onValue.lowercased() == preset.onValue.lowercased()
+        }
+        if exists {
+            appendLog("preset '\(preset.title)' sudah ada di daftar mod")
+            return
+        }
+        store.mods.append(ModPatch(
+            name: preset.name,
+            module: preset.module,
+            offset: preset.offset,
+            type: preset.type,
+            onValue: preset.onValue,
+            offValue: preset.offValue
+        ))
+        appendLog("preset '\(preset.title)' ditambahkan; aktifkan toggle setelah attach")
     }
 
     private func addMod() {
