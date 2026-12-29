@@ -73,7 +73,8 @@ def parse_slice(f, base, size, endian):
 def scan_strings(f, base, size):
     found_markers = set()
     hits = set()
-    pat = re.compile(rb"[ -~]{8,}")
+    kw = "|".join(KEYWORDS).encode()
+    pat = re.compile(rb"[ -~]{0,60}(?:" + kw + rb")[ -~]{0,120}", re.I)
     chunk_size = 4 * 1024 * 1024
     done = 0
     f.seek(base)
@@ -86,11 +87,8 @@ def scan_strings(f, base, size):
             if m in chunk:
                 found_markers.add(m.decode("ascii", "replace"))
         for m in pat.finditer(chunk):
-            s = m.group()
-            low = s.lower()
-            if any(k.encode() in low for k in KEYWORDS):
-                if len(hits) < 120:
-                    hits.add(s[:200].decode("ascii", "replace"))
+            if len(hits) < 120:
+                hits.add(m.group()[:200].decode("ascii", "replace"))
     return found_markers, hits
 
 def main():
