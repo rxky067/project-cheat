@@ -58,6 +58,9 @@ struct RuntimePatcherView: View {
                             Text("Semua return 1").tag(2)
                             Text("GetReport+Ioctl=0 (Init asli)").tag(3)
                             Text("Ioctl=0 saja").tag(4)
+                            Text("Init=1 saja").tag(5)
+                            Text("GetReport=0 saja").tag(6)
+                            Text("GetReport=1 saja").tag(7)
                         }
                         .pickerStyle(.menu)
                         .disabled(isBusy)
@@ -283,6 +286,14 @@ struct RuntimePatcherView: View {
             case 3:
                 rcIoctl = pe_patch_mov0_ret(&target, base + rIoctlReal)
                 rcReport = pe_patch_mov0_ret(&target, base + rReport)
+            case 4:
+                rcIoctl = pe_patch_mov0_ret(&target, base + rIoctlReal)
+            case 5:
+                rcInit = pe_patch_mov1_ret(&target, base + rInit)
+            case 6:
+                rcReport = pe_patch_mov0_ret(&target, base + rReport)
+            case 7:
+                rcReport = pe_patch_mov1_ret(&target, base + rReport)
             default:
                 rcIoctl = pe_patch_mov0_ret(&target, base + rIoctlReal)
             }
