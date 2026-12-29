@@ -6,6 +6,7 @@ struct RuntimePatcherView: View {
     @State private var attachedProc: UInt64 = 0
     @State private var attached: Bool = false
     @State private var patchedAnogs: Bool = false
+    @State private var skipAnogsTest: Bool = false
     @State private var anogsMode: Int = 0
     @State private var log: String = ""
     @State private var isBusy: Bool = false
@@ -69,21 +70,33 @@ struct RuntimePatcherView: View {
                         }
                         .buttonStyle(.bordered)
                         .disabled(!attached || isBusy)
+                        Button(action: testModWithoutAnogs) {
+                            Label("Test Mod tanpa Anogs", systemImage: "exclamationmark.triangle")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(!attached || isBusy)
                         if patchedAnogs {
                             HStack {
                                 Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
                                 Text("Anogs patched").font(.caption)
                             }
                         }
+                        if skipAnogsTest {
+                            HStack {
+                                Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
+                                Text("TEST: anogs TIDAK dipatch").font(.caption)
+                            }
+                        }
                     }
                 }
 
-                if patchedAnogs {
+                if patchedAnogs || skipAnogsTest {
                     ModMenuView(pid: targetPid, expectedProc: attachedProc, log: $log) {
                         self.attached = false
                         self.targetPid = 0
                         self.attachedProc = 0
                         self.patchedAnogs = false
+                        self.skipAnogsTest = false
                     }
                 }
 
@@ -152,12 +165,14 @@ struct RuntimePatcherView: View {
                     self.targetName = Self.procName(&target)
                     self.attached = true
                     self.patchedAnogs = false
+                    self.skipAnogsTest = false
                     self.appendLog("attach OK pid=\(target.pid) proc=0x\(String(target.proc, radix: 16)) vm_map=0x\(String(target.vm_map, radix: 16))")
                 } else {
                     self.targetPid = 0
                     self.attachedProc = 0
                     self.attached = false
                     self.patchedAnogs = false
+                    self.skipAnogsTest = false
                     if rc == -3 {
                         self.appendLog("attach FAILED rc=-3: proses '\(name)' tidak ditemukan (buka game dulu)")
                     } else {
@@ -183,12 +198,14 @@ struct RuntimePatcherView: View {
                     self.targetName = Self.procName(&target)
                     self.attached = true
                     self.patchedAnogs = false
+                    self.skipAnogsTest = false
                     self.appendLog("attach game OK pid=\(target.pid) name='\(self.targetName)'")
                 } else {
                     self.targetPid = 0
                     self.attached = false
                     self.attachedProc = 0
                     self.patchedAnogs = false
+                    self.skipAnogsTest = false
                     if rc == -5 {
                         self.appendLog("attach game FAILED rc=-5: process game tidak ditemukan (buka game dulu)")
                     } else {
@@ -206,6 +223,7 @@ struct RuntimePatcherView: View {
         let mode = anogsMode
         isBusy = true
         patchedAnogs = false
+        skipAnogsTest = false
         appendLog("patching anogs 1.1.6 mode=\(mode) …")
         DispatchQueue.global(qos: .userInitiated).async {
             var target = pa_target_t()
@@ -308,6 +326,13 @@ struct RuntimePatcherView: View {
                 }
             }
         }
+    }
+
+    private func testModWithoutAnogs() {
+        guard !isBusy, attached, targetPid > 0, attachedProc != 0 else { return }
+        patchedAnogs = false
+        skipAnogsTest = true
+        appendLog("TEST: anogs TIDAK dipatch; Mod Menu dibuka untuk tes game/mod")
     }
 
     private func testReadImage() {
