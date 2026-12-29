@@ -99,6 +99,13 @@ struct RuntimePatcherView: View {
         log += "[\(ts)] \(s)\n"
     }
 
+    private static func procName(_ target: inout pa_target_t) -> String {
+        withUnsafeBytes(of: &target.name) { raw in
+            let end = raw.firstIndex(of: 0) ?? raw.endIndex
+            return String(decoding: raw[..<end], as: UTF8.self)
+        }
+    }
+
     private static let timeFmt: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
@@ -120,7 +127,7 @@ struct RuntimePatcherView: View {
                 if rc == 0 {
                     self.targetPid = target.pid
                     self.attachedProc = target.proc
-                    self.targetName = String(cString: &target.name.0)
+                    self.targetName = Self.procName(&target)
                     self.attached = true
                     self.patchedAnogs = false
                     self.appendLog("attach OK pid=\(target.pid) proc=0x\(String(target.proc, radix: 16)) vm_map=0x\(String(target.vm_map, radix: 16))")
@@ -147,7 +154,7 @@ struct RuntimePatcherView: View {
                 if rc == 0 {
                     self.targetPid = target.pid
                     self.attachedProc = target.proc
-                    self.targetName = String(cString: &target.name.0)
+                    self.targetName = Self.procName(&target)
                     self.attached = true
                     self.patchedAnogs = false
                     self.appendLog("attach game OK pid=\(target.pid) name='\(self.targetName)'")
