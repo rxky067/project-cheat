@@ -354,6 +354,14 @@ struct ModMenuView: View {
                     self.finish("mod '\(patchName)': gagal baca original @0x\(String(addr, radix: 16)) rc=\(rcRead)")
                     return
                 }
+                if let expectedBytes = Self.expectedOriginal(module: patch.module, offset: off,
+                                                                type: patch.type, onValue: patch.onValue),
+                   original != expectedBytes {
+                    let got = original.map { String(format: "%02X", $0) }.joined()
+                    let want = expectedBytes.map { String(format: "%02X", $0) }.joined()
+                    self.finish("mod '\(patchName)': original mismatch @0x\(String(off, radix: 16)) got=[\(got)] want=[\(want)]; dibatalkan")
+                    return
+                }
             }
 
             let rcWrite = bytesToWrite.withUnsafeBytes { raw in
@@ -430,6 +438,18 @@ struct ModMenuView: View {
 
     private func originalKey(pid: Int32, patch: ModPatch) -> String {
         "\(pid)-\(expectedProc)-\(patch.id.uuidString)"
+    }
+
+    private static func expectedOriginal(module: String, offset: UInt64,
+                                         type: String, onValue: String) -> [UInt8]? {
+        let value = onValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if module == "main" && type == "u32" && offset == 0x48F7BE8 && value == "0x14000093" {
+            return [0x60, 0x12, 0x00, 0x54]
+        }
+        if module == "main" && type == "u32" && offset == 0x880DFC8 && value == "0xd65f03c0" {
+            return [0xFF, 0x03, 0x01, 0xD1]
+        }
+        return nil
     }
 
     private static func parseOffset(_ text: String) -> UInt64? {
