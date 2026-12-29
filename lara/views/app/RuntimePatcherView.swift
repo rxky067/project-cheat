@@ -3,6 +3,7 @@ import SwiftUI
 struct RuntimePatcherView: View {
     @State private var targetName: String = "MHMobile-IOS-Shipping"
     @State private var targetPid: Int32 = 0
+    @State private var attachedProc: UInt64 = 0
     @State private var attached: Bool = false
     @State private var patchedAnogs: Bool = false
     @State private var log: String = ""
@@ -106,18 +107,28 @@ struct RuntimePatcherView: View {
 
     private func attach() {
         guard !isBusy else { return }
+        let name = targetName
         isBusy = true
-        appendLog("attach name=\(targetName)")
+        appendLog("attach name=\(name)")
         DispatchQueue.global(qos: .userInitiated).async {
             var target = pa_target_t()
-            let rc = pa_attach_by_name(targetName, &target)
+            let rc = name.withCString { cname in
+                pa_attach_by_name(cname, &target)
+            }
             DispatchQueue.main.async {
                 self.isBusy = false
                 if rc == 0 {
                     self.targetPid = target.pid
+                    self.attachedProc = target.proc
+                    self.targetName = String(cString: &target.name.0)
                     self.attached = true
+                    self.patchedAnogs = false
                     self.appendLog("attach OK pid=\(target.pid) proc=0x\(String(target.proc, radix: 16)) vm_map=0x\(String(target.vm_map, radix: 16))")
                 } else {
+                    self.targetPid = 0
+                    self.attachedProc = 0
+                    self.attached = false
+                    self.patchedAnogs = false
                     self.appendLog("attach FAILED rc=\(rc)")
                 }
             }
@@ -135,10 +146,16 @@ struct RuntimePatcherView: View {
                 self.isBusy = false
                 if rc == 0 {
                     self.targetPid = target.pid
+                    self.attachedProc = target.proc
                     self.targetName = String(cString: &target.name.0)
                     self.attached = true
+                    self.patchedAnogs = false
                     self.appendLog("attach game OK pid=\(target.pid) name='\(self.targetName)'")
                 } else {
+                    self.targetPid = 0
+                    self.attached = false
+                    self.attachedProc = 0
+                    self.patchedAnogs = false
                     self.appendLog("attach game FAILED rc=\(rc)")
                 }
             }
@@ -146,16 +163,30 @@ struct RuntimePatcherView: View {
     }
 
     private func patchAnogs() {
-        guard !isBusy, attached else { return }
+        guard !isBusy, attached, targetPid > 0, attachedProc != 0 else { return }
+        let pid = targetPid
+        let expectedProc = attachedProc
         isBusy = true
+        patchedAnogs = false
         appendLog("patching anogs 1.1.6 …")
         DispatchQueue.global(qos: .userInitiated).async {
             var target = pa_target_t()
-            let rcAttach = pa_attach_by_name(self.targetName, &target)
+            let rcAttach = pa_attach_by_pid(pid, &target)
             guard rcAttach == 0 else {
                 DispatchQueue.main.async {
                     self.isBusy = false
-                    self.appendLog("patch: attach failed rc=\(rcAttach)")
+                    self.appendLog("patch: attach failed pid=\(pid) rc=\(rcAttach)")
+                }
+                return
+            }
+            guard target.proc == expectedProc else {
+                DispatchQueue.main.async {
+                    self.isBusy = false
+                    self.attached = false
+                    self.targetPid = 0
+                    self.attachedProc = 0
+                    self.patchedAnogs = false
+                    self.appendLog("patch: target pid/proc changed (pid=\(pid)); please re-attach")
                 }
                 return
             }
@@ -175,6 +206,18 @@ struct RuntimePatcherView: View {
             let rIoctl = UInt64(ANO_116_IOCTL)
             let rReport = UInt64(ANO_116_GET_REPORT)
 
+            func inBounds(_ off: UInt64) -> Bool {
+                guard off <= size, (size - off) >= 4 else { return false }
+                return base <= UInt64.max - off
+            }
+            guard inBounds(rInit), inBounds(rIoctl), inBounds(rReport) else {
+                DispatchQueue.main.async {
+                    self.isBusy = false
+                    self.appendLog("patch: offset out of bounds (base=0x\(String(base, radix: 16)) size=0x\(String(size, radix: 16)))")
+                }
+                return
+            }
+
             let rc1 = pe_patch_ret(&target, base + rInit)
             let rc2 = pe_patch_ret(&target, base + rIoctl)
             let rc3 = pe_patch_ret(&target, base + rReport)
@@ -192,16 +235,29 @@ struct RuntimePatcherView: View {
     }
 
     private func testReadImage() {
-        guard !isBusy, attached else { return }
+        guard !isBusy, attached, targetPid > 0, attachedProc != 0 else { return }
+        let pid = targetPid
+        let expectedProc = attachedProc
         isBusy = true
         appendLog("test read anogs image base …")
         DispatchQueue.global(qos: .userInitiated).async {
             var target = pa_target_t()
-            let rcAttach = pa_attach_by_name(self.targetName, &target)
+            let rcAttach = pa_attach_by_pid(pid, &target)
             guard rcAttach == 0 else {
                 DispatchQueue.main.async {
                     self.isBusy = false
-                    self.appendLog("test: attach failed rc=\(rcAttach)")
+                    self.appendLog("test: attach failed pid=\(pid) rc=\(rcAttach)")
+                }
+                return
+            }
+            guard target.proc == expectedProc else {
+                DispatchQueue.main.async {
+                    self.isBusy = false
+                    self.attached = false
+                    self.targetPid = 0
+                    self.attachedProc = 0
+                    self.patchedAnogs = false
+                    self.appendLog("test: target pid/proc changed (pid=\(pid)); please re-attach")
                 }
                 return
             }
