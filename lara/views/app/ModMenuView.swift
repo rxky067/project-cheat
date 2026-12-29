@@ -1,5 +1,6 @@
 import SwiftUI
 import Foundation
+import Combine
 
 struct ModPatch: Identifiable, Codable, Equatable {
     var id: UUID = UUID()
