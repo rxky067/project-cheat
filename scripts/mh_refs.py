@@ -30,7 +30,7 @@ def main():
         pats4.append((off, label, va, struct.pack("<I", off)))
         pages.setdefault(va & ~0xfff, []).append((off, label, va, va & 0xfff))
     hits4 = {off: [] for off, _, _, _ in pats4}
-    xrefs = {off: [] for off, _, _ in pats4}
+    xrefs = {off: [] for off, _ in specs}
     top_re = re.compile(b"[\x90\xb0\xd0\xf0]")
     chunk_size = 16 * 1024 * 1024
     pos = 0
