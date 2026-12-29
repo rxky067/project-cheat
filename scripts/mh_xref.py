@@ -25,7 +25,7 @@ def main():
     chunk_size = 16 * 1024 * 1024
     pos = 0
     prev = b""
-    top_re = re.compile(b"[\x90-\x93]")
+    top_re = re.compile(b"[\x90\xb0\xd0\xf0]")
     with open(path, "rb") as f:
         while True:
             chunk = f.read(chunk_size)
