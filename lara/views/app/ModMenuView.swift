@@ -480,6 +480,10 @@ struct ModMenuView: View {
             let backMatch = (pawn != 0 && rcBack == 0 && pawnBack == controller)
             lines.append("Pawn+3D8 (Controller back) = \(hx(pawnBack)) rc=\(rcBack) \(backMatch ? "MATCH" : "MISMATCH")")
 
+            let (vtable, rcVT) = modRead64(&target, pawn == 0 ? 0 : pawn + 0x0)
+            let expectVT = base + 0xC3181A0
+            lines.append("Pawn+0 vtable = \(hx(vtable)) rc=\(rcVT) expect=\(hx(expectVT)) \(vtable == expectVT ? "MATCH" : "MISMATCH")")
+
             let (attr, rcAttr) = modRead64(&target, pawn == 0 ? 0 : pawn + 0xA0)
             let (inv, rcInv) = modRead32(&target, pawn == 0 ? 0 : pawn + 0x260)
             lines.append("Pawn+A0 = \(hx(attr)) rc=\(rcAttr) | Pawn+260 = \(hx(UInt64(inv))) rc=\(rcInv)")
