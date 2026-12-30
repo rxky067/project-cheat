@@ -671,6 +671,35 @@ struct ModMenuView: View {
             if pstate != 0 {
                 scanObject("playerstate", pstate)
             }
+
+            // ---- pointer chase: scan memory of pawn/controller/playerstate for any
+            // object whose vtable matches expectVT (the TakeHealthDamage target class) ----
+            func scanPointerChase(_ startObj: UInt64, _ label: String) {
+                guard startObj != 0 else { return }
+                var scanAddr: UInt64 = startObj
+                while scanAddr < startObj + 0x3000 {
+                    var (ptrtarget, rcP) = modRead64(&target, scanAddr)
+                    if rcP == 0, ptrtarget != 0 {
+                        var (vt, rcV) = modRead64(&target, ptrtarget + 0x0)
+                        if rcV == 0, vt == expectVT {
+                            var (attr, rcA) = modRead64(&target, ptrtarget + 0xA0)
+                            var (inv, rcI) = modRead32(&target, ptrtarget + 0x260)
+                            foundEntities.append("\(label)@\(hx(scanAddr)) -> obj=\(hx(ptrtarget)) A0=\(hx(attr)) 260=\(hx(UInt64(inv))) rc=\(rcI)")
+                            break
+                        }
+                    }
+                    scanAddr += 8
+                }
+            }
+
+            if pawn != 0 {
+                scanPointerChase(pawn, "pawn-ptr")
+            }
+            scanPointerChase(controller, "ctrl-ptr")
+            if pstate != 0 {
+                scanPointerChase(pstate, "ps-ptr")
+            }
+
             if !foundEntities.isEmpty {
                 lines.append("entity-scan: \(foundEntities.joined(separator: " | "))")
             }
