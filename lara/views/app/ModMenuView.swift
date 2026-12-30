@@ -640,7 +640,6 @@ struct ModMenuView: View {
             // TakeHealthDamage expects [entity+0xa0] component and [entity+0x260] invincible flag.
             // The Pawn vtable does NOT match base+0xC3181A0 at runtime, so scan both Pawn
             // and Controller neighborhoods for objects whose vtable matches that class.
-            let expectVT = base + 0xC3181A0
             var foundEntities: [String] = []
             func scanObject(_ label: String, _ obj: UInt64) {
                 guard obj != 0 else { return }
