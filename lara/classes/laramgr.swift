@@ -445,6 +445,18 @@ final class laramgr: ObservableObject {
             completion()
             return
         }
+        if CheatPanelController.shared.keepRemoteAliveForOverlay {
+            // The floating in-game cheat panel lives in SpringBoard and is
+            // polled from this app's background audio-keepalive thread. Keep
+            // RemoteCall + carrier alive until the panel is closed/stopped.
+            sceneIsActive = false
+            appInBackground = true
+            print("[lifecycle] suspendForBackground skipped: cheat panel overlay active")
+            fflush(stdout)
+            logmsg("lifecycle background: cheat panel active; keeping RemoteCall + carrier alive")
+            completion()
+            return
+        }
         backgroundSuspendInFlight = true
         sceneIsActive = false
         appInBackground = true
@@ -507,6 +519,7 @@ final class laramgr: ObservableObject {
         fflush(stdout)
         sceneIsActive = true
         appInBackground = false
+        CheatPanelController.shared.handleSceneBecameActiveCleanup()
         cy_resume_external_proc()
         if showrespring {
             showrespring = false

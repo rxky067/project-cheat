@@ -27,6 +27,7 @@
 #import "themer.h"
 #import "font_patcher.h"
 #import "tendies.h"
+#import "cheatpanel.h"
 
 #define CY_EXPORT __attribute__((visibility("default")))
 
@@ -116,6 +117,45 @@ CY_EXPORT void cy_stop_all_status_overlays(void)
     (void)statbar_stop_in_session();
     (void)nsbar_stop_in_session();
     (void)nicebarlite_stop_in_session();
+    (void)cheatpanel_stop_in_session();
+}
+
+// ---- In-game Cheat Panel ------------------------------------------------
+
+CY_EXPORT bool cy_cheatpanel_start(void *proc)
+{
+    if (!proc) return false;
+    cy_set_external_proc(cy_proc(proc));
+    return cheatpanel_install_in_session();
+}
+
+CY_EXPORT int cy_cheatpanel_poll(void *proc)
+{
+    if (proc) cy_set_external_proc(cy_proc(proc));
+    return cheatpanel_poll_command_in_session();
+}
+
+CY_EXPORT bool cy_cheatpanel_set_status(void *proc, const char *text)
+{
+    if (proc) cy_set_external_proc(cy_proc(proc));
+    return cheatpanel_set_status_in_session(text);
+}
+
+CY_EXPORT bool cy_cheatpanel_set_button_title(void *proc, int command, const char *title)
+{
+    if (proc) cy_set_external_proc(cy_proc(proc));
+    return cheatpanel_set_button_title_in_session(command, title);
+}
+
+CY_EXPORT bool cy_cheatpanel_stop(void *proc)
+{
+    if (proc) cy_set_external_proc(cy_proc(proc));
+    return cheatpanel_stop_in_session();
+}
+
+CY_EXPORT void cy_cheatpanel_forget(void)
+{
+    cheatpanel_forget_remote_state();
 }
 
 CY_EXPORT bool cy_nicebarlite_apply(void *proc, const char *json)
