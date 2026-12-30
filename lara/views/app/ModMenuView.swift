@@ -815,7 +815,7 @@ struct ModMenuView: View {
     }
 }
 
-private func modResolvePawn(_ target: inout pa_target_t, base: UInt64)
+func modResolvePawn(_ target: inout pa_target_t, base: UInt64)
     -> (controller: UInt64, pawn: UInt64?, error: String?) {
     let (gworld, rcGW) = modRead64(&target, base + 0xCE4F450)
     guard rcGW == 0, gworld != 0 else { return (0, nil, "GWorld rc=\(rcGW)") }
@@ -839,14 +839,14 @@ private func modResolvePawn(_ target: inout pa_target_t, base: UInt64)
     return (controller, pawn, nil)
 }
 
-private func modRead64(_ target: inout pa_target_t, _ addr: UInt64) -> (UInt64, Int32) {
+func modRead64(_ target: inout pa_target_t, _ addr: UInt64) -> (UInt64, Int32) {
     guard addr != 0 else { return (0, -99) }
     var value: UInt64 = 0
     let rc = pr_read_buf(&target, addr, &value, 8)
     return (value, rc)
 }
 
-private func modRead32(_ target: inout pa_target_t, _ addr: UInt64) -> (UInt32, Int32) {
+func modRead32(_ target: inout pa_target_t, _ addr: UInt64) -> (UInt32, Int32) {
     guard addr != 0 else { return (0, -99) }
     var value: UInt32 = 0
     let rc = pr_read_buf(&target, addr, &value, 4)
