@@ -640,10 +640,10 @@ struct ModMenuView: View {
 
             // ---- pointer chase: scan memory of pawn/controller/playerstate for any
             // object whose vtable matches expectVT (the TakeHealthDamage target class) ----
-            func scanPointerChase(_ startObj: UInt64, _ label: String) {
+            func scanPointerChase(_ startObj: UInt64, _ label: String, _ range: UInt64 = 0x10000) {
                 guard startObj != 0 else { return }
                 var scanAddr: UInt64 = startObj
-                while scanAddr < startObj + 0x3000 {
+                while scanAddr < startObj + range {
                     var (ptrtarget, rcP) = modRead64(&target, scanAddr)
                     if rcP == 0, ptrtarget != 0 {
                         var (vt, rcV) = modRead64(&target, ptrtarget + 0x0)
@@ -658,12 +658,31 @@ struct ModMenuView: View {
                 }
             }
 
-            if pawn != 0 {
-                scanPointerChase(pawn, "pawn-ptr")
+            // ---- scan Pawn memory for HP/Stamina-like floats (100.0 = 0x42C80000) ----
+            func scanPawnFloats(_ startObj: UInt64, _ label: String) {
+                guard startObj != 0 else { return }
+                var scanAddr: UInt64 = startObj
+                let hpFloat: UInt32 = 0x42C80000 // 100.0f
+                var found: [String] = []
+                while scanAddr < startObj + 0x1000 {
+                    var (val, rc) = modRead32(&target, scanAddr)
+                    if rc == 0, val == hpFloat {
+                        found.append("\(label)+\(hx(scanAddr - startObj)) = 100.0f")
+                    }
+                    scanAddr += 4
+                }
+                if !found.isEmpty {
+                    foundEntities.append(found.joined(separator: " | "))
+                }
             }
-            scanPointerChase(controller, "ctrl-ptr")
+
+            if pawn != 0 {
+                scanPointerChase(pawn, "pawn-ptr", 0x10000)
+                scanPawnFloats(pawn, "pawn")
+            }
+            scanPointerChase(controller, "ctrl-ptr", 0x10000)
             if pstate != 0 {
-                scanPointerChase(pstate, "ps-ptr")
+                scanPointerChase(pstate, "ps-ptr", 0x10000)
             }
 
             if !foundEntities.isEmpty {
