@@ -138,6 +138,19 @@ struct ModMenuView: View {
                     }
                 }
 
+                Toggle(isOn: Binding(
+                    get: { store.enabled.contains(Self.invincibleId) },
+                    set: { setInvincible($0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Invincible (Pawn+0x260 = 1)")
+                        Text("Data write via pointer chain GWorld → Pawn. Bukan patch kode.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .disabled(isBusy)
+
                 Button {
                     debugPlayerChain()
                 } label: {
@@ -213,6 +226,101 @@ struct ModMenuView: View {
         .onAppear { store.syncRuntime(proc: expectedProc) }
         .onChange(of: expectedProc) { newProc in
             store.syncRuntime(proc: newProc)
+        }
+    }
+
+    private static let invincibleId = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
+
+    private func setInvincible(_ on: Bool) {
+        guard !isBusy else { return }
+        let targetPid = pid
+        let expected = expectedProc
+        let key = "\(pid)-\(expectedProc)-invincible260"
+        let storedOriginal = store.originals[key]
+        if !on && storedOriginal == nil {
+            appendLog("invincible: original byte tidak tersedia; toggle ON lagi")
+            return
+        }
+        let moduleName = "MHMobile-IOS-Shipping"
+        isBusy = true
+        appendLog("invincible: attach pid=\(targetPid) …")
+        DispatchQueue.global(qos: .userInitiated).async {
+            var target = pa_target_t()
+            let rcAttach = pa_attach_by_pid(targetPid, &target)
+            guard rcAttach == 0 else {
+                if rcAttach == -3 {
+                    self.targetLost("invincible: PID \(targetPid) sudah tidak ada (game restart/tertutup). Tekan Attach lalu Patch Anogs lagi.")
+                } else {
+                    self.finish("invincible: attach failed rc=\(rcAttach)")
+                }
+                return
+            }
+            guard target.proc == expected else {
+                self.targetLost("invincible: target pid/proc berubah (game restart); tekan Attach lalu Patch Anogs lagi")
+                return
+            }
+
+            var base: UInt64 = 0
+            var size: UInt64 = 0
+            let rcFind = moduleName.withCString { cname in
+                pr_find_image_base(&target, cname, &base, &size)
+            }
+            guard rcFind == 0, base != 0 else {
+                self.finish("invincible: module \(moduleName) tidak ditemukan rc=\(rcFind)")
+                return
+            }
+
+            let resolved = modResolvePawn(&target, base: base)
+            guard let pawn = resolved.pawn else {
+                self.finish("invincible: gagal resolve Pawn: \(resolved.error ?? "unknown")")
+                return
+            }
+            func hx(_ v: UInt64) -> String { "0x" + String(v, radix: 16) }
+            let flagAddr = pawn + 0x260
+
+            if on {
+                var original: UInt8 = 0
+                let rcRead = pr_read_buf(&target, flagAddr, &original, 1)
+                guard rcRead == 0 else {
+                    self.finish("invincible: gagal baca original @\(hx(flagAddr)) rc=\(rcRead)")
+                    return
+                }
+                var one: UInt8 = 1
+                let rcWrite = pr_write_buf(&target, flagAddr, &one, 1)
+                var readback: UInt8 = 0
+                let rcCheck = pr_read_buf(&target, flagAddr, &readback, 1)
+                guard rcWrite == 0 else {
+                    self.finish("invincible: gagal write @\(hx(flagAddr)) rc=\(rcWrite)")
+                    return
+                }
+                DispatchQueue.main.async {
+                    self.isBusy = false
+                    self.store.originals[key] = [original]
+                    var next = self.store.enabled
+                    next.insert(Self.invincibleId)
+                    self.store.enabled = next
+                    self.appendLog("invincible ON pawn=\(hx(pawn)) @\(hx(flagAddr)) orig=\(original) verify=\(readback) rc=\(rcCheck) \(rcCheck == 0 && readback == 1 ? "MATCH" : "MISMATCH")")
+                }
+            } else {
+                let original = storedOriginal!
+                let rcWrite = original.withUnsafeBytes { raw in
+                    pr_write_buf(&target, flagAddr, raw.baseAddress!, 1)
+                }
+                var readback: UInt8 = 0
+                let rcCheck = pr_read_buf(&target, flagAddr, &readback, 1)
+                guard rcWrite == 0 else {
+                    self.finish("invincible: gagal restore @\(hx(flagAddr)) rc=\(rcWrite)")
+                    return
+                }
+                DispatchQueue.main.async {
+                    self.isBusy = false
+                    self.store.originals.removeValue(forKey: key)
+                    var next = self.store.enabled
+                    next.remove(Self.invincibleId)
+                    self.store.enabled = next
+                    self.appendLog("invincible OFF pawn=\(hx(pawn)) @\(hx(flagAddr)) restore=\(original[0]) verify=\(readback) rc=\(rcCheck) \(rcCheck == 0 && readback == original[0] ? "MATCH" : "MISMATCH")")
+                }
+            }
         }
     }
 
@@ -616,6 +724,30 @@ struct ModMenuView: View {
             return withUnsafeBytes(of: &le) { Array($0.prefix(width)) }
         }
     }
+}
+
+private func modResolvePawn(_ target: inout pa_target_t, base: UInt64)
+    -> (controller: UInt64, pawn: UInt64?, error: String?) {
+    let (gworld, rcGW) = modRead64(&target, base + 0xCE4F450)
+    guard rcGW == 0, gworld != 0 else { return (0, nil, "GWorld rc=\(rcGW)") }
+    let (gi, rcGI) = modRead64(&target, gworld + 0x1F8)
+    guard rcGI == 0, gi != 0 else { return (0, nil, "GameInstance rc=\(rcGI)") }
+    let (lpData, rcLPData) = modRead64(&target, gi + 0x38)
+    let (lpCount, rcLPCount) = modRead32(&target, gi + 0x40)
+    guard rcLPData == 0, rcLPCount == 0, lpData != 0, lpCount > 0 else {
+        return (0, nil, "LocalPlayers rc=\(rcLPData)/\(rcLPCount) count=\(lpCount)")
+    }
+    let (lp0, rcLP0) = modRead64(&target, lpData)
+    guard rcLP0 == 0, lp0 != 0 else { return (0, nil, "LocalPlayer rc=\(rcLP0)") }
+    let (controller, rcCtrl) = modRead64(&target, lp0 + 0x30)
+    guard rcCtrl == 0, controller != 0 else { return (0, nil, "Controller rc=\(rcCtrl)") }
+    let (pawn, rcPawn) = modRead64(&target, controller + 0x3E8)
+    guard rcPawn == 0, pawn != 0 else { return (controller, nil, "Pawn rc=\(rcPawn)") }
+    let (back, rcBack) = modRead64(&target, pawn + 0x3D8)
+    guard rcBack == 0, back == controller else {
+        return (controller, nil, "back-pointer mismatch rc=\(rcBack)")
+    }
+    return (controller, pawn, nil)
 }
 
 private func modRead64(_ target: inout pa_target_t, _ addr: UInt64) -> (UInt64, Int32) {
