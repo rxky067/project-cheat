@@ -66,8 +66,6 @@ struct ModMenuView: View {
     let onTargetLost: () -> Void
 
     @ObservedObject private var store = ModMenuStore.shared
-    @ObservedObject private var panel = CheatPanelController.shared
-    @ObservedObject private var appMgr = laramgr.shared
     @State private var isBusy = false
     @State private var showAdd = false
     @State private var name = ""
@@ -152,38 +150,6 @@ struct ModMenuView: View {
                     }
                 }
                 .disabled(isBusy)
-
-                Divider()
-
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Button {
-                            if panel.panelActive {
-                                panel.stop()
-                            } else {
-                                panel.start(pid: pid, expectedProc: expectedProc)
-                            }
-                        } label: {
-                            Label(panel.panelActive ? "Tutup Panel In-Game" : "Tampilkan Panel In-Game",
-                                  systemImage: panel.panelActive ? "xmark.rectangle" : "rectangle.on.rectangle")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(isBusy || panel.busy || !appMgr.rcready || pid <= 0 || expectedProc == 0)
-                        if panel.busy { ProgressView() }
-                    }
-                    Text(panel.status)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    if !appMgr.rcready {
-                        Text("Butuh RemoteCall SpringBoard. Inisialisasi RemoteCall di menu utama dulu.")
-                            .font(.caption)
-                            .foregroundColor(.orange)
-                    } else {
-                        Text("Panel melayang di atas game. Keepalive audio otomatis aktif selama panel dipakai.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                }
 
                 Divider()
 
@@ -830,7 +796,7 @@ struct ModMenuView: View {
     }
 }
 
-func modResolvePawn(_ target: inout pa_target_t, base: UInt64)
+private func modResolvePawn(_ target: inout pa_target_t, base: UInt64)
     -> (controller: UInt64, pawn: UInt64?, error: String?) {
     let (gworld, rcGW) = modRead64(&target, base + 0xCE4F450)
     guard rcGW == 0, gworld != 0 else { return (0, nil, "GWorld rc=\(rcGW)") }
@@ -854,14 +820,14 @@ func modResolvePawn(_ target: inout pa_target_t, base: UInt64)
     return (controller, pawn, nil)
 }
 
-func modRead64(_ target: inout pa_target_t, _ addr: UInt64) -> (UInt64, Int32) {
+private func modRead64(_ target: inout pa_target_t, _ addr: UInt64) -> (UInt64, Int32) {
     guard addr != 0 else { return (0, -99) }
     var value: UInt64 = 0
     let rc = pr_read_buf(&target, addr, &value, 8)
     return (value, rc)
 }
 
-func modRead32(_ target: inout pa_target_t, _ addr: UInt64) -> (UInt32, Int32) {
+private func modRead32(_ target: inout pa_target_t, _ addr: UInt64) -> (UInt32, Int32) {
     guard addr != 0 else { return (0, -99) }
     var value: UInt32 = 0
     let rc = pr_read_buf(&target, addr, &value, 4)
