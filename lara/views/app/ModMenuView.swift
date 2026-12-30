@@ -658,13 +658,13 @@ struct ModMenuView: View {
                 }
             }
 
-            // ---- scan Pawn memory for HP/Stamina-like floats (100.0 = 0x42C80000) ----
-            func scanPawnFloats(_ startObj: UInt64, _ label: String) {
+            // ---- scan entity memory for HP/Stamina-like floats (100.0 = 0x42C80000) ----
+            func scanEntityFloats(_ startObj: UInt64, _ label: String) {
                 guard startObj != 0 else { return }
                 var scanAddr: UInt64 = startObj
                 let hpFloat: UInt32 = 0x42C80000 // 100.0f
                 var found: [String] = []
-                while scanAddr < startObj + 0x1000 {
+                while scanAddr < startObj + 0x2000 {
                     var (val, rc) = modRead32(&target, scanAddr)
                     if rc == 0, val == hpFloat {
                         found.append("\(label)+\(hx(scanAddr - startObj)) = 100.0f")
@@ -677,12 +677,14 @@ struct ModMenuView: View {
             }
 
             if pawn != 0 {
-                scanPointerChase(pawn, "pawn-ptr", 0x10000)
-                scanPawnFloats(pawn, "pawn")
+                scanPointerChase(pawn, "pawn-ptr", 0x40000)
+                scanEntityFloats(pawn, "pawn")
             }
-            scanPointerChase(controller, "ctrl-ptr", 0x10000)
+            scanPointerChase(controller, "ctrl-ptr", 0x40000)
+            scanEntityFloats(controller, "ctrl")
             if pstate != 0 {
-                scanPointerChase(pstate, "ps-ptr", 0x10000)
+                scanPointerChase(pstate, "ps-ptr", 0x40000)
+                scanEntityFloats(pstate, "ps")
             }
 
             if !foundEntities.isEmpty {
