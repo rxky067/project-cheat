@@ -636,6 +636,46 @@ struct ModMenuView: View {
             let (cam, rcCam) = modRead64(&target, controller + 0x460)
             lines.append("Controller+448 (PlayerState?) = \(hx(pstate)) rc=\(rcPS) | +460 (Camera?) = \(hx(cam)) rc=\(rcCam)")
 
+            // ---- vtable-guided entity scan for the TakeHealthDamage target ----
+            // TakeHealthDamage expects [entity+0xa0] component and [entity+0x260] invincible flag.
+            // The Pawn vtable does NOT match base+0xC3181A0 at runtime, so scan both Pawn
+            // and Controller neighborhoods for objects whose vtable matches that class.
+            let expectVT = base + 0xC3181A0
+            var foundEntities: [String] = []
+            func scanObject(_ label: String, _ obj: UInt64) {
+                guard obj != 0 else { return }
+                var (vt, rcV) = modRead64(&target, obj + 0x0)
+                if rcV == 0, vt == expectVT {
+                    var (attr, rcA) = modRead64(&target, obj + 0xA0)
+                    var (inv, rcI) = modRead32(&target, obj + 0x260)
+                    foundEntities.append("\(label) obj=\(hx(obj)) A0=\(hx(attr)) rc=\(rcA) 260=\(hx(UInt64(inv))) rc=\(rcI)")
+                } else if rcV == 0 {
+                    foundEntities.append("\(label) obj=\(hx(obj)) vtable=\(hx(vt)) (want \(hx(expectVT)))")
+                }
+            }
+            if pawn != 0 {
+                // scan Pawn first 0x1000 bytes for vtable hits
+                var scanAddr: UInt64 = pawn
+                while scanAddr < pawn + 0x1000 {
+                    var (vt, rcV) = modRead64(&target, scanAddr)
+                    if rcV == 0, vt == expectVT {
+                        // treat scanAddr as an object base
+                        scanObject("pawn-mem@", scanAddr)
+                        break
+                    }
+                    scanAddr += 8
+                }
+                scanObject("pawn", pawn)
+            }
+            scanObject("controller", controller)
+            // PlayerState candidate
+            if pstate != 0 {
+                scanObject("playerstate", pstate)
+            }
+            if !foundEntities.isEmpty {
+                lines.append("entity-scan: \(foundEntities.joined(separator: " | "))")
+            }
+
             self.finish(lines.joined(separator: "\n"))
         }
     }
