@@ -138,6 +138,14 @@ struct ModMenuView: View {
                     }
                 }
 
+                Button {
+                    debugPlayerChain()
+                } label: {
+                    Label("Debug Pointer Player", systemImage: "scope")
+                }
+                .buttonStyle(.bordered)
+                .disabled(isBusy)
+
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Preset 1.1.6")
                         .font(.caption).bold()
@@ -390,6 +398,100 @@ struct ModMenuView: View {
         }
     }
 
+    private func debugPlayerChain() {
+        guard !isBusy else { return }
+        let targetPid = pid
+        let expected = expectedProc
+        let moduleName = "MHMobile-IOS-Shipping"
+        isBusy = true
+        appendLog("debug player: attach pid=\(targetPid) …")
+        DispatchQueue.global(qos: .userInitiated).async {
+            var target = pa_target_t()
+            let rcAttach = pa_attach_by_pid(targetPid, &target)
+            guard rcAttach == 0 else {
+                if rcAttach == -3 {
+                    self.targetLost("debug: PID \(targetPid) sudah tidak ada (game restart/tertutup). Tekan Attach lalu Patch Anogs lagi.")
+                } else {
+                    self.finish("debug: attach failed rc=\(rcAttach)")
+                }
+                return
+            }
+            guard target.proc == expected else {
+                self.targetLost("debug: target pid/proc berubah (game restart); tekan Attach lalu Patch Anogs lagi")
+                return
+            }
+
+            var base: UInt64 = 0
+            var size: UInt64 = 0
+            let rcFind = moduleName.withCString { cname in
+                pr_find_image_base(&target, cname, &base, &size)
+            }
+            guard rcFind == 0, base != 0 else {
+                self.finish("debug: module \(moduleName) tidak ditemukan rc=\(rcFind)")
+                return
+            }
+
+            func hx(_ v: UInt64) -> String { "0x" + String(v, radix: 16) }
+            var lines: [String] = []
+            lines.append("dbg base=\(hx(base)) size=\(hx(size))")
+
+            let gworldAddr = base + 0xCE4F450
+            let (gworld, rcGW) = modRead64(&target, gworldAddr)
+            lines.append("GWorld @+CE4F450 (\(hx(gworldAddr))) = \(hx(gworld)) rc=\(rcGW)")
+            guard rcGW == 0, gworld != 0 else {
+                self.finish(lines.joined(separator: "\n"))
+                return
+            }
+
+            let (gi, rcGI) = modRead64(&target, gworld + 0x1F8)
+            lines.append("GameInstance @GWorld+1F8 = \(hx(gi)) rc=\(rcGI)")
+            guard rcGI == 0, gi != 0 else {
+                self.finish(lines.joined(separator: "\n"))
+                return
+            }
+
+            let (lpData, rcLPData) = modRead64(&target, gi + 0x38)
+            let (lpCount, rcLPCount) = modRead32(&target, gi + 0x40)
+            lines.append("LocalPlayers data(+38)=\(hx(lpData)) rc=\(rcLPData) count(+40)=\(lpCount) rc=\(rcLPCount)")
+            guard rcLPData == 0, rcLPCount == 0, lpData != 0, lpCount > 0 else {
+                self.finish(lines.joined(separator: "\n"))
+                return
+            }
+
+            let (lp0, rcLP0) = modRead64(&target, lpData)
+            lines.append("LocalPlayer[0]=\(hx(lp0)) rc=\(rcLP0)")
+            guard rcLP0 == 0, lp0 != 0 else {
+                self.finish(lines.joined(separator: "\n"))
+                return
+            }
+
+            let (controller, rcCtrl) = modRead64(&target, lp0 + 0x30)
+            lines.append("PlayerController @LocalPlayer+30 = \(hx(controller)) rc=\(rcCtrl)")
+            guard rcCtrl == 0, controller != 0 else {
+                self.finish(lines.joined(separator: "\n"))
+                return
+            }
+
+            let (pawn, rcPawn) = modRead64(&target, controller + 0x3E8)
+            let (weakPawn, rcWeakPawn) = modRead64(&target, controller + 0x3F0)
+            lines.append("Controller+3E8 (Pawn?) = \(hx(pawn)) rc=\(rcPawn) | +3F0 (weak?) = \(hx(weakPawn)) rc=\(rcWeakPawn)")
+
+            let (pawnBack, rcBack) = modRead64(&target, pawn == 0 ? 0 : pawn + 0x3D8)
+            let backMatch = (pawn != 0 && rcBack == 0 && pawnBack == controller)
+            lines.append("Pawn+3D8 (Controller back) = \(hx(pawnBack)) rc=\(rcBack) \(backMatch ? "MATCH" : "MISMATCH")")
+
+            let (attr, rcAttr) = modRead64(&target, pawn == 0 ? 0 : pawn + 0xA0)
+            let (inv, rcInv) = modRead32(&target, pawn == 0 ? 0 : pawn + 0x260)
+            lines.append("Pawn+A0 = \(hx(attr)) rc=\(rcAttr) | Pawn+260 = \(hx(UInt64(inv))) rc=\(rcInv)")
+
+            let (pstate, rcPS) = modRead64(&target, controller + 0x448)
+            let (cam, rcCam) = modRead64(&target, controller + 0x460)
+            lines.append("Controller+448 (PlayerState?) = \(hx(pstate)) rc=\(rcPS) | +460 (Camera?) = \(hx(cam)) rc=\(rcCam)")
+
+            self.finish(lines.joined(separator: "\n"))
+        }
+    }
+
     private func finishWrite(patchId: UUID, key: String, name: String, on: Bool,
                              addr: UInt64, bytes: [UInt8], original: [UInt8],
                              readback: [UInt8], rc: Int32) {
@@ -510,4 +612,18 @@ struct ModMenuView: View {
             return withUnsafeBytes(of: &le) { Array($0.prefix(width)) }
         }
     }
+}
+
+private func modRead64(_ target: inout pa_target_t, _ addr: UInt64) -> (UInt64, Int32) {
+    guard addr != 0 else { return (0, -99) }
+    var value: UInt64 = 0
+    let rc = pr_read_buf(&target, addr, &value, 8)
+    return (value, rc)
+}
+
+private func modRead32(_ target: inout pa_target_t, _ addr: UInt64) -> (UInt32, Int32) {
+    guard addr != 0 else { return (0, -99) }
+    var value: UInt32 = 0
+    let rc = pr_read_buf(&target, addr, &value, 4)
+    return (value, rc)
 }
