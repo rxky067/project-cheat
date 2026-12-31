@@ -12,18 +12,6 @@ struct ModPatch: Identifiable, Codable, Equatable {
     var offValue: String = ""
 }
 
-struct ModPreset: Identifiable {
-    let id: String
-    let title: String
-    let detail: String
-    let name: String
-    let module: String
-    let offset: String
-    let type: String
-    let onValue: String
-    let offValue: String
-}
-
 final class ModMenuStore: ObservableObject {
     static let shared = ModMenuStore()
 
@@ -77,31 +65,6 @@ struct ModMenuView: View {
     @State private var offValue = ""
 
     private let types = ["u8", "u16", "u32", "u64", "f32", "f64"]
-    private let presets: [ModPreset] = [
-        ModPreset(
-            id: "no-hp-loss",
-            title: "No HP Loss (damage jadi 0)",
-            detail: "0x48F7BF0: fcvt s12,d0 -> fmov s12,wzr. Damage 0, jalur kode normal, tidak crash.",
-            name: "No HP Loss",
-            module: "main",
-            offset: "0x48F7BF0",
-            type: "u32",
-            onValue: "0x1E2703EC",
-            offValue: ""
-        ),
-        ModPreset(
-            id: "no-damage-stamina",
-            title: "No Damage Stamina",
-            detail: "0x880DFC8: ret di pengurang CurStamina saat menerima damage.",
-            name: "No Damage Stamina",
-            module: "main",
-            offset: "0x880DFC8",
-            type: "u32",
-            onValue: "0xD65F03C0",
-            offValue: ""
-        )
-    ]
-
     var body: some View {
         GroupBox(label: Label("Mod Menu", systemImage: "slider.horizontal.3")) {
             VStack(alignment: .leading, spacing: 10) {
@@ -152,44 +115,56 @@ struct ModMenuView: View {
                 }
                 .disabled(isBusy)
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Cheat Cepat")
-                        .font(.caption).bold()
-                    HStack(spacing: 8) {
-                        Button {
-                            cheat.directToggle(1, pid: pid, expectedProc: expectedProc)
-                        } label: {
-                            Label(cheat.invincibleOn ? "Invincible: ON" : "Invincible: OFF", systemImage: "shield")
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(isBusy)
-
-                        Button {
+                Toggle(isOn: Binding(
+                    get: { cheat.unlimitedStaminaOn },
+                    set: { newValue in
+                        if newValue != cheat.unlimitedStaminaOn {
                             cheat.directToggle(4, pid: pid, expectedProc: expectedProc)
-                        } label: {
-                            Label(cheat.unlimitedStaminaOn ? "Stamina: ON" : "Stamina: MAX", systemImage: "figure.run")
                         }
-                        .buttonStyle(.bordered)
-                        .disabled(isBusy)
                     }
-                    HStack(spacing: 8) {
-                        Button {
-                            cheat.directToggle(5, pid: pid, expectedProc: expectedProc)
-                        } label: {
-                            Label(cheat.damage2xOn ? "Damage: 2x" : "Damage: 1x", systemImage: "bolt")
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(isBusy)
-
-                        Button {
-                            cheat.directToggle(6, pid: pid, expectedProc: expectedProc)
-                        } label: {
-                            Label(cheat.teleportOn ? "Teleport: ON" : "Teleport: OFF", systemImage: "location")
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(isBusy)
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Stamina MAX (slot 6 = 9999)")
+                        Text("Tulis Stamina = 9999 tiap 150ms.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     }
                 }
+                .disabled(isBusy)
+
+                Toggle(isOn: Binding(
+                    get: { cheat.damage2xOn },
+                    set: { newValue in
+                        if newValue != cheat.damage2xOn {
+                            cheat.directToggle(5, pid: pid, expectedProc: expectedProc)
+                        }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Damage 2x")
+                        Text("Monitor Health lalu kurangi lagi sebesar delta (plan B).")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .disabled(isBusy)
+
+                Toggle(isOn: Binding(
+                    get: { cheat.teleportOn },
+                    set: { newValue in
+                        if newValue != cheat.teleportOn {
+                            cheat.directToggle(6, pid: pid, expectedProc: expectedProc)
+                        }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Teleport ke Marker")
+                        Text("Offset marker masih pending.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .disabled(isBusy)
 
                 Divider()
 
@@ -213,27 +188,6 @@ struct ModMenuView: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(isBusy)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Preset 1.1.6")
-                        .font(.caption).bold()
-                    ForEach(presets) { preset in
-                        Button {
-                            addPreset(preset)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(preset.title)
-                                    .font(.caption)
-                                Text(preset.detail)
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundColor(.secondary)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(isBusy)
-                    }
-                }
 
                 Button {
                     showAdd.toggle()
@@ -388,26 +342,6 @@ struct ModMenuView: View {
             get: { store.enabled.contains(mod.id) },
             set: { newValue in setEnabled(mod, newValue) }
         )
-    }
-
-    private func addPreset(_ preset: ModPreset) {
-        let exists = store.mods.contains {
-            $0.module == preset.module && $0.offset.lowercased() == preset.offset.lowercased() &&
-            $0.type == preset.type && $0.onValue.lowercased() == preset.onValue.lowercased()
-        }
-        if exists {
-            appendLog("preset '\(preset.title)' sudah ada di daftar mod")
-            return
-        }
-        store.mods.append(ModPatch(
-            name: preset.name,
-            module: preset.module,
-            offset: preset.offset,
-            type: preset.type,
-            onValue: preset.onValue,
-            offValue: preset.offValue
-        ))
-        appendLog("preset '\(preset.title)' ditambahkan; aktifkan toggle setelah attach")
     }
 
     private func addMod() {
