@@ -663,7 +663,9 @@ struct ModMenuView: View {
                         let namePtr = rd64(buf, eoff)
                         let nameLen = Int(rd32(buf, eoff + 8))
                         let idx = rd32(buf, eoff + 0x10)
-                        if !isPtr(namePtr) || nameLen < 3 || nameLen > 40 || idx >= 0x2C8 { continue }
+                        // Wide FName strings only need 2-byte alignment, not 8.
+                        let namePtrOk = namePtr >= 0x100000000 && namePtr < 0x0000800000000000 && (namePtr & 1) == 0
+                        if !namePtrOk || nameLen < 3 || nameLen > 40 || idx >= 0x2C8 { continue }
                         let (nbuf, nr) = modReadBulk(&target, namePtr, nameLen * 2 + 2)
                         if nr != 0 || nbuf.count < nameLen * 2 { continue }
                         var ascii: [UInt8] = []
