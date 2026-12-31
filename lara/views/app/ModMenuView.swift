@@ -146,7 +146,7 @@ struct ModMenuView: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Damage 2x")
-                        Text("Attack[1] dikali 2 tiap 150ms (balik saat OFF).")
+                        Text("Attack[1] attrSet + snapshot combat dikali 2 tiap 150ms (balik saat OFF).")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -237,8 +237,10 @@ struct ModMenuView: View {
             .padding(.vertical, 4)
         }
         .onReceive(NotificationCenter.default.publisher(for: .cheatLog)) { note in
-            if let line = note.object as? String {
-                appendLog("[Cheat] \(line.replacingOccurrences(of: "\n", with: " | "))")
+            if let text = note.object as? String {
+                for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+                    appendLog("[Cheat] \(line)")
+                }
             }
         }
         .onAppear { store.syncRuntime(proc: expectedProc) }
@@ -540,7 +542,7 @@ struct ModMenuView: View {
 
             func hx(_ v: UInt64) -> String { "0x" + String(v, radix: 16) }
             var lines: [String] = []
-            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=60")
+            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=61")
 
             let gworldAddr = base + 0xCE4F450
             let (gworld, rcGW) = modRead64(&target, gworldAddr)
