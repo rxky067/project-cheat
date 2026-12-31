@@ -55,6 +55,7 @@ final class CheatController: ObservableObject {
     private var lastPawn: UInt64 = 0
     private var lastAttrSet: UInt64 = 0
     private var lastController: UInt64 = 0
+    private var lastGameInstance: UInt64 = 0
     private var lastApplyError: String = ""
 
     private let gameImageName = "MHMobile-IOS-Shipping"
@@ -242,31 +243,46 @@ final class CheatController: ObservableObject {
         guard let attached = attachGame() else { return }
         var target = attached.0
         let base = attached.1
-        let resolved = modResolvePawn(&target, base: base)
         var pawn: UInt64 = 0
-        if let p = resolved.pawn {
-            pawn = p
-            lastController = resolved.controller
-        } else if lastController != 0 {
-            // Fallback kalau GWorld lagi transisi: coba controller terakhir yang valid.
-            for off: UInt64 in [0x3E8, 0x3F0] {
-                let (cand, rc) = modRead64(&target, lastController + off)
-                if rc == 0, isPtr(cand) {
-                    let (back, rcBack) = modRead64(&target, cand + 0x3D8)
-                    let (vt, rcVt) = modRead64(&target, cand)
-                    if (rcBack == 0 && back == lastController) || (rcVt == 0 && vt == base + 0xC596130) {
-                        pawn = cand
-                        break
+        var resolveErr = "unknown"
+        // UGameInstance persisten lintas loading map. Pakai cache GI dulu supaya
+        // tidak tergantung GWorld yang bisa invalid saat transisi map.
+        if lastGameInstance != 0 {
+            let viaGI = modResolvePawnFromGI(&target, base: base, gi: lastGameInstance)
+            if let p = viaGI.pawn {
+                pawn = p
+                lastController = viaGI.controller
+            } else {
+                resolveErr = "viaGI: \(viaGI.error ?? "unknown")"
+            }
+        }
+        if pawn == 0 {
+            let resolved = modResolvePawn(&target, base: base)
+            if let p = resolved.pawn {
+                pawn = p
+                lastController = resolved.controller
+                if resolved.gameInstance != 0 { lastGameInstance = resolved.gameInstance }
+            } else {
+                resolveErr += " | GWorld: \(resolved.error ?? "unknown")"
+                if lastController != 0 {
+                    // Fallback kalau GWorld + GI lagi transisi: coba controller terakhir.
+                    for off: UInt64 in [0x3E8, 0x3F0] {
+                        let (cand, rc) = modRead64(&target, lastController + off)
+                        if rc == 0, isPtr(cand) {
+                            let (back, rcBack) = modRead64(&target, cand + 0x3D8)
+                            let (vt, rcVt) = modRead64(&target, cand)
+                            if (rcBack == 0 && back == lastController) || (rcVt == 0 && vt == base + 0xC596130) {
+                                pawn = cand
+                                break
+                            }
+                        }
                     }
                 }
+                guard pawn != 0 else {
+                    logApplyErrorOnce("pawn belum ketemu saat reapply: \(resolveErr)")
+                    return
+                }
             }
-            guard pawn != 0 else {
-                logApplyErrorOnce("pawn belum ketemu saat reapply: \(resolved.error ?? "unknown")")
-                return
-            }
-        } else {
-            logApplyErrorOnce("pawn belum ketemu saat reapply: \(resolved.error ?? "unknown")")
-            return
         }
         let attrSet = resolveAttrSet(&target, pawn: pawn)
         guard attrSet != 0 else {
@@ -469,7 +485,8 @@ final class CheatController: ObservableObject {
             return
         }
         lastController = resolved.controller
-        lines.append("step2 pawn controller=\(hex(resolved.controller)) pawn=\(hex(pawn))")
+        if resolved.gameInstance != 0 { lastGameInstance = resolved.gameInstance }
+        lines.append("step2 pawn controller=\(hex(resolved.controller)) gameInstance=\(hex(resolved.gameInstance)) pawn=\(hex(pawn))")
 
         let attr = resolveAttrSetInfo(&target, pawn: pawn)
         let attrSet = attr.0
@@ -574,7 +591,8 @@ final class CheatController: ObservableObject {
             return
         }
         lastController = resolved.controller
-        lines.append("step2 pawn controller=\(hex(resolved.controller)) pawn=\(hex(pawn))")
+        if resolved.gameInstance != 0 { lastGameInstance = resolved.gameInstance }
+        lines.append("step2 pawn controller=\(hex(resolved.controller)) gameInstance=\(hex(resolved.gameInstance)) pawn=\(hex(pawn))")
 
         let attr = resolveAttrSetInfo(&target, pawn: pawn)
         let attrSet = attr.0
@@ -632,7 +650,8 @@ final class CheatController: ObservableObject {
             return
         }
         lastController = resolved.controller
-        lines.append("step2 pawn controller=\(hex(resolved.controller)) pawn=\(hex(pawn))")
+        if resolved.gameInstance != 0 { lastGameInstance = resolved.gameInstance }
+        lines.append("step2 pawn controller=\(hex(resolved.controller)) gameInstance=\(hex(resolved.gameInstance)) pawn=\(hex(pawn))")
 
         let attr = resolveAttrSetInfo(&target, pawn: pawn)
         let attrSet = attr.0
@@ -718,7 +737,8 @@ final class CheatController: ObservableObject {
             return
         }
         lastController = resolved.controller
-        lines.append("step2 pawn controller=\(hex(resolved.controller)) pawn=\(hex(pawn))")
+        if resolved.gameInstance != 0 { lastGameInstance = resolved.gameInstance }
+        lines.append("step2 pawn controller=\(hex(resolved.controller)) gameInstance=\(hex(resolved.gameInstance)) pawn=\(hex(pawn))")
         lines.append("step3 offset posisi player & marker masih pending (belum ditulis)")
         teleportEnabled = turningOn
         lines.append("RESULT: PENDING - Teleport \(turningOn ? "ON" : "OFF") (offset marker belum resolve)")

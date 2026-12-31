@@ -542,7 +542,7 @@ struct ModMenuView: View {
 
             func hx(_ v: UInt64) -> String { "0x" + String(v, radix: 16) }
             var lines: [String] = []
-            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=72")
+            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=73")
 
             let gworldAddr = base + 0xCE4F450
             let (gworldRaw, rcGW) = modRead64(&target, gworldAddr)
@@ -1126,10 +1126,43 @@ func modRememberGWorld(_ raw: UInt64, _ resolved: UInt64) {
     gWorldResolveLock.unlock()
 }
 
-func modResolvePawn(_ target: inout pa_target_t, base: UInt64)
+func modResolvePawnFromGI(_ target: inout pa_target_t, base: UInt64, gi: UInt64)
     -> (controller: UInt64, pawn: UInt64?, error: String?) {
+    guard gi != 0 else { return (0, nil, "GameInstance 0") }
+    let (lpData, rcLPData) = modRead64(&target, gi + 0x38)
+    let (lpCount, rcLPCount) = modRead32(&target, gi + 0x40)
+    if rcLPData != 0 || rcLPCount != 0 || lpData == 0 || lpCount == 0 {
+        return (0, nil, "LocalPlayers rc=\(rcLPData)/\(rcLPCount) count=\(lpCount)")
+    }
+    let (lp0, rcLP0) = modRead64(&target, lpData)
+    if rcLP0 != 0 || lp0 == 0 {
+        return (0, nil, "LocalPlayer rc=\(rcLP0)")
+    }
+    let (controller, rcCtrl) = modRead64(&target, lp0 + 0x30)
+    if rcCtrl != 0 || controller == 0 {
+        return (0, nil, "Controller rc=\(rcCtrl)")
+    }
+    let (pawn, rcPawn) = modRead64(&target, controller + 0x3E8)
+    if rcPawn == 0, pawn != 0 {
+        let (back, rcBack) = modRead64(&target, pawn + 0x3D8)
+        if rcBack == 0, back == controller { return (controller, pawn, nil) }
+        let (vt, rcVt) = modRead64(&target, pawn)
+        if rcVt == 0, vt == base + 0xC596130 { return (controller, pawn, nil) }
+    }
+    let (weak, rcWeak) = modRead64(&target, controller + 0x3F0)
+    if rcWeak == 0, weak != 0 {
+        let (back2, rcBack2) = modRead64(&target, weak + 0x3D8)
+        if rcBack2 == 0, back2 == controller { return (controller, weak, nil) }
+        let (vt2, rcVt2) = modRead64(&target, weak)
+        if rcVt2 == 0, vt2 == base + 0xC596130 { return (controller, weak, nil) }
+    }
+    return (0, nil, "Pawn rc=\(rcPawn) back mismatch")
+}
+
+func modResolvePawn(_ target: inout pa_target_t, base: UInt64)
+    -> (controller: UInt64, gameInstance: UInt64, pawn: UInt64?, error: String?) {
     let (gworldRaw, rcGW) = modRead64(&target, base + 0xCE4F450)
-    guard rcGW == 0, gworldRaw != 0 else { return (0, nil, "GWorld rc=\(rcGW)") }
+    guard rcGW == 0, gworldRaw != 0 else { return (0, 0, nil, "GWorld rc=\(rcGW)") }
 
     var lastError = "GWorld invalid"
     for gw in modGWorldCandidates(gworldRaw) {
@@ -1138,51 +1171,14 @@ func modResolvePawn(_ target: inout pa_target_t, base: UInt64)
             lastError = "GameInstance rc=\(rcGI) gw=\(String(gw, radix: 16))"
             continue
         }
-        let (lpData, rcLPData) = modRead64(&target, gi + 0x38)
-        let (lpCount, rcLPCount) = modRead32(&target, gi + 0x40)
-        if rcLPData != 0 || rcLPCount != 0 || lpData == 0 || lpCount == 0 {
-            lastError = "LocalPlayers rc=\(rcLPData)/\(rcLPCount) count=\(lpCount)"
-            continue
+        let r = modResolvePawnFromGI(&target, base: base, gi: gi)
+        if let pawn = r.pawn {
+            modRememberGWorld(gworldRaw, gw)
+            return (r.controller, gi, pawn, nil)
         }
-        let (lp0, rcLP0) = modRead64(&target, lpData)
-        if rcLP0 != 0 || lp0 == 0 {
-            lastError = "LocalPlayer rc=\(rcLP0)"
-            continue
-        }
-        let (controller, rcCtrl) = modRead64(&target, lp0 + 0x30)
-        if rcCtrl != 0 || controller == 0 {
-            lastError = "Controller rc=\(rcCtrl)"
-            continue
-        }
-        let (pawn, rcPawn) = modRead64(&target, controller + 0x3E8)
-        if rcPawn == 0, pawn != 0 {
-            let (back, rcBack) = modRead64(&target, pawn + 0x3D8)
-            if rcBack == 0, back == controller {
-                modRememberGWorld(gworldRaw, gw)
-                return (controller, pawn, nil)
-            }
-            let (vt, rcVt) = modRead64(&target, pawn)
-            if rcVt == 0, vt == base + 0xC596130 {
-                modRememberGWorld(gworldRaw, gw)
-                return (controller, pawn, nil)
-            }
-        }
-        let (weak, rcWeak) = modRead64(&target, controller + 0x3F0)
-        if rcWeak == 0, weak != 0 {
-            let (back2, rcBack2) = modRead64(&target, weak + 0x3D8)
-            if rcBack2 == 0, back2 == controller {
-                modRememberGWorld(gworldRaw, gw)
-                return (controller, weak, nil)
-            }
-            let (vt2, rcVt2) = modRead64(&target, weak)
-            if rcVt2 == 0, vt2 == base + 0xC596130 {
-                modRememberGWorld(gworldRaw, gw)
-                return (controller, weak, nil)
-            }
-        }
-        lastError = "Pawn rc=\(rcPawn) back mismatch gw=\(String(gw, radix: 16))"
+        lastError = "\(r.error ?? "pawn fail") gw=\(String(gw, radix: 16))"
     }
-    return (0, nil, lastError)
+    return (0, 0, nil, lastError)
 }
 
 func modRead64(_ target: inout pa_target_t, _ addr: UInt64) -> (UInt64, Int32) {
