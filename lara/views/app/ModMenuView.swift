@@ -632,6 +632,7 @@ struct ModMenuView: View {
             // ---- resolve gameplay attribute indices from runtime FName table ----
             // Global at base+0xD14B000+0xAA8 -> entries[stride 0x20]:
             //   +0 name TCHAR*, +8 len, +0x10 attribute slot index (<0x2c8).
+            var attrIndices: [String: UInt32] = [:]
             let attrTableGlobal = base + 0xD14B000
             let (entriesPtr, rcEntries) = modRead64(&target, attrTableGlobal + 0xAA8)
             let (entryCount32, rcCount) = modRead32(&target, attrTableGlobal + 0xAB0)
@@ -667,6 +668,7 @@ struct ModMenuView: View {
                         scannedEntries += 1
                         if wanted.contains(s) && !seenNames.contains(s) {
                             seenNames.insert(s)
+                            attrIndices[s] = idx
                             foundNames.append("\(s)=idx\(idx)@\(hx(chunkAddr + UInt64(eoff)))")
                         }
                     }
@@ -688,10 +690,21 @@ struct ModMenuView: View {
             }
 
             // ---- scan Pawn/Controller/PlayerState pointers for UObjects with a
-            // main-image vtable, and check +0x10fc (cached attribute-set slot) ----
+            // main-image vtable, and collect attribute-component candidates ----
             var ptrLines: [String] = []
             var attrCandidates: [UInt64] = []
             var attrSeen = Set<UInt64>()
+            var objCandidates: [(UInt64, String)] = []
+            func addAttrCand(_ obj: UInt64, _ tag: String) {
+                guard obj != 0, !attrSeen.contains(obj), attrCandidates.count < 12 else { return }
+                let (vt, rc) = modRead64(&target, obj)
+                guard rc == 0, vt >= base, vt < base + size else { return }
+                let (sample, rcS) = modReadBulk(&target, obj + 0x1ED8, 0x40)
+                guard rcS == 0, sample.count == 0x40 else { return }
+                attrSeen.insert(obj)
+                attrCandidates.append(obj)
+                lines.append("attrCand[\(tag)] \(hx(obj)) vt=+\(hx(vt - base)) s0=\(hx(rd64(sample, 0))) s8=\(hx(rd64(sample, 8)))")
+            }
             func scanPointers(_ obj: UInt64, _ label: String, _ range: Int, _ limit: Int) {
                 guard obj != 0, ptrLines.count < 70 else { return }
                 var count = 0
@@ -704,31 +717,37 @@ struct ModMenuView: View {
                         let (vt, rcV) = modRead64(&target, v)
                         guard rcV == 0, vt >= base, vt < base + size else { continue }
                         let (raw10fc, rcA) = modRead64(&target, v + 0x10FC)
+                        let (d8, rcD8) = modRead64(&target, v + 0xD8)
                         var extra = "vt=+\(hx(vt - base))"
                         if rcA == 0 && raw10fc != 0 {
                             extra += " c10fc=\(hx(raw10fc))"
-                            if isPtr(raw10fc) {
-                                let (avt, rcAv) = modRead64(&target, raw10fc)
-                                if rcAv == 0, avt >= base, avt < base + size {
-                                    extra += " attrVT=+\(hx(avt - base))"
-                                    if !attrSeen.contains(raw10fc) {
-                                        attrSeen.insert(raw10fc)
-                                        attrCandidates.append(raw10fc)
-                                    }
-                                }
-                            }
+                        }
+                        if rcD8 == 0 && isPtr(d8) {
+                            extra += " d8=\(hx(d8))"
+                            addAttrCand(d8, "\(label)+\(hx(addr - obj))->d8")
+                        }
+                        if objCandidates.count < 80 {
+                            objCandidates.append((v, "\(label)+\(hx(addr - obj))"))
                         }
                         ptrLines.append("  \(label)+\(hx(addr - obj)) -> \(hx(v)) \(extra)")
                         count += 1
                     }
                 }
             }
-            if pawn != 0 { scanPointers(pawn, "pawn", 0x2000, 35) }
+            if pawn != 0 {
+                let (d8, rcD8) = modRead64(&target, pawn + 0xD8)
+                if rcD8 == 0 && isPtr(d8) { addAttrCand(d8, "pawn+d8") }
+                scanPointers(pawn, "pawn", 0x2000, 35)
+            }
             scanPointers(controller, "ctrl", 0x2000, 25)
             if pstate != 0 { scanPointers(pstate, "ps", 0x1000, 15) }
             if !ptrLines.isEmpty {
                 lines.append("ptr-scan:")
                 lines.append(contentsOf: ptrLines)
+            }
+            // UObject candidates themselves may be the attribute component.
+            for (v, tag) in objCandidates where attrCandidates.count < 12 {
+                addAttrCand(v, tag)
             }
 
             // ---- float scans: 100.0f / 1000.0f / 2000.0f ----
@@ -769,10 +788,35 @@ struct ModMenuView: View {
                     lines.append("ctor-floats: " + adjusted.joined(separator: " | "))
                 }
             }
-            // Candidate attribute-set object float scan (first 0x3000 bytes).
-            for (idx, cand) in attrCandidates.prefix(3).enumerated() {
+            // Read attribute slots at [attrComp+0x1ed8 + slot*4] for each candidate.
+            let attrNames = ["Character", "Health", "Stamina", "MaxHealth", "StaminaMax",
+                             "RedHealth", "HealthRegeneration", "Invincible", "IsInvincible"]
+            for (idx, cand) in attrCandidates.prefix(12).enumerated() {
+                let (abuf, arc) = modReadBulk(&target, cand + 0x1ED8, 0x2C8 * 4)
+                if arc == 0 && abuf.count >= 0x2C8 * 4 {
+                    var parts: [String] = []
+                    for name in attrNames {
+                        if let slot = attrIndices[name] {
+                            let f = Float(bitPattern: rd32(abuf, Int(slot) * 4))
+                            parts.append("\(name)[\(slot)]=\(String(format: "%.3f", f))")
+                        }
+                    }
+                    lines.append("attrComp[\(idx)]=\(hx(cand)) named: " + (parts.isEmpty ? "(no idx map)" : parts.joined(separator: " ")))
+                    var nz: [String] = []
+                    for s in 0..<0x2C8 {
+                        let bits = rd32(abuf, s * 4)
+                        let f = Float(bitPattern: bits)
+                        if bits != 0 && f.isFinite && abs(f) < 1.0e9 {
+                            nz.append("\(s)=\(String(format: "%.2f", f))")
+                            if nz.count >= 90 { break }
+                        }
+                    }
+                    lines.append("attrComp[\(idx)] nonzero(\(nz.count)): " + nz.joined(separator: " "))
+                } else {
+                    lines.append("attrComp[\(idx)]=\(hx(cand)) slot-read rc=\(arc)")
+                }
                 let h = scanFloats(cand, "attr\(idx)", 0x3000, 40)
-                lines.append("attr\(idx)=\(hx(cand)) floats: " + (h.isEmpty ? "(none)" : h.joined(separator: " | ")))
+                if !h.isEmpty { lines.append("attrComp[\(idx)] floats: " + h.joined(separator: " | ")) }
             }
 
             self.finish(lines.joined(separator: "\n"))
