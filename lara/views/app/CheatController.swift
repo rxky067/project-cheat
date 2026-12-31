@@ -9,6 +9,7 @@ final class CheatController: ObservableObject {
     static let shared = CheatController()
 
     @Published var status = "Belum ada aksi."
+    @Published var logTick = 0
     @Published var invincibleOn = false
     @Published var unlimitedStaminaOn = false
     @Published var damage2xOn = false
@@ -162,6 +163,7 @@ final class CheatController: ObservableObject {
     private func setStatus(_ text: String) {
         DispatchQueue.main.async { [weak self] in
             self?.status = text
+            self?.logTick += 1
         }
         laramgr.shared.logmsg("[Cheat] \(text.replacingOccurrences(of: "\n", with: " | "))")
     }

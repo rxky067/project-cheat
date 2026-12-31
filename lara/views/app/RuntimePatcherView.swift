@@ -149,9 +149,6 @@ struct RuntimePatcherView: View {
                             .buttonStyle(.bordered)
                             .disabled(!attached || isBusy)
                         }
-                        Text(cheat.status)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
                     }
                 }
 
@@ -186,6 +183,10 @@ struct RuntimePatcherView: View {
             .padding()
         }
         .navigationTitle("Runtime Patcher")
+        .onChange(of: cheat.logTick) { _ in
+            let line = cheat.status.replacingOccurrences(of: "\n", with: " | ")
+            appendLog("[Cheat] \(line)")
+        }
     }
 
     private func appendLog(_ s: String) {
