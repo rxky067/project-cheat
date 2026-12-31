@@ -591,7 +591,7 @@ struct ModMenuView: View {
             lines.append("Pawn+3D8 (Controller back) = \(hx(pawnBack)) rc=\(rcBack) \(backMatch ? "MATCH" : "MISMATCH")")
 
             let (vtable, rcVT) = modRead64(&target, pawn == 0 ? 0 : pawn + 0x0)
-            let expectVT = base + 0xC3181A0
+            let expectVT = base + 0xC596130 // AMHCharacterBase
             lines.append("Pawn+0 vtable = \(hx(vtable)) rc=\(rcVT) expect=\(hx(expectVT)) \(vtable == expectVT ? "MATCH" : "MISMATCH")")
 
             let (attr, rcAttr) = modRead64(&target, pawn == 0 ? 0 : pawn + 0xA0)
@@ -602,93 +602,132 @@ struct ModMenuView: View {
             let (cam, rcCam) = modRead64(&target, controller + 0x460)
             lines.append("Controller+448 (PlayerState?) = \(hx(pstate)) rc=\(rcPS) | +460 (Camera?) = \(hx(cam)) rc=\(rcCam)")
 
-            // ---- vtable-guided entity scan for the TakeHealthDamage target ----
-            // TakeHealthDamage expects [entity+0xa0] component and [entity+0x260] invincible flag.
-            // The Pawn vtable does NOT match base+0xC3181A0 at runtime, so scan both Pawn
-            // and Controller neighborhoods for objects whose vtable matches that class.
-            var foundEntities: [String] = []
-            func scanObject(_ label: String, _ obj: UInt64) {
-                guard obj != 0 else { return }
-                var (vt, rcV) = modRead64(&target, obj + 0x0)
-                if rcV == 0, vt == expectVT {
-                    var (attr, rcA) = modRead64(&target, obj + 0xA0)
-                    var (inv, rcI) = modRead32(&target, obj + 0x260)
-                    foundEntities.append("\(label) obj=\(hx(obj)) A0=\(hx(attr)) rc=\(rcA) 260=\(hx(UInt64(inv))) rc=\(rcI)")
-                } else if rcV == 0 {
-                    foundEntities.append("\(label) obj=\(hx(obj)) vtable=\(hx(vt)) (want \(hx(expectVT)))")
-                }
+            // ---- helpers (all bulk reads; avoids per-word vmmapfindentry cost) ----
+            func rd64(_ buf: [UInt8], _ off: Int) -> UInt64 {
+                var v: UInt64 = 0
+                for j in 0..<8 { v |= UInt64(buf[off + j]) << UInt64(8 * j) }
+                return v
             }
-            if pawn != 0 {
-                // scan Pawn first 0x1000 bytes for vtable hits
-                var scanAddr: UInt64 = pawn
-                while scanAddr < pawn + 0x1000 {
-                    var (vt, rcV) = modRead64(&target, scanAddr)
-                    if rcV == 0, vt == expectVT {
-                        // treat scanAddr as an object base
-                        scanObject("pawn-mem@", scanAddr)
-                        break
-                    }
-                    scanAddr += 8
-                }
-                scanObject("pawn", pawn)
+            func rd32(_ buf: [UInt8], _ off: Int) -> UInt32 {
+                var v: UInt32 = 0
+                for j in 0..<4 { v |= UInt32(buf[off + j]) << UInt32(8 * j) }
+                return v
             }
-            scanObject("controller", controller)
-            // PlayerState candidate
-            if pstate != 0 {
-                scanObject("playerstate", pstate)
+            func isPtr(_ v: UInt64) -> Bool {
+                return v >= 0x100000000 && v < 0x0000800000000000 && (v & 7) == 0
+            }
+            func readChunks(_ startObj: UInt64, _ total: Int, _ chunk: Int = 0x800) -> [(UInt64, [UInt8])] {
+                guard startObj != 0 else { return [] }
+                var out: [(UInt64, [UInt8])] = []
+                var off = 0
+                while off < total {
+                    let sz = min(chunk, total - off)
+                    let (buf, rc) = modReadBulk(&target, startObj + UInt64(off), sz)
+                    if rc == 0, buf.count == sz { out.append((startObj + UInt64(off), buf)) }
+                    off += sz
+                }
+                return out
             }
 
-            // ---- pointer chase: scan memory of pawn/controller/playerstate for any
-            // object whose vtable matches expectVT (the TakeHealthDamage target class) ----
-            func scanPointerChase(_ startObj: UInt64, _ label: String, _ range: UInt64 = 0x10000) {
-                guard startObj != 0 else { return }
-                var scanAddr: UInt64 = startObj
-                while scanAddr < startObj + range {
-                    var (ptrtarget, rcP) = modRead64(&target, scanAddr)
-                    if rcP == 0, ptrtarget != 0 {
-                        var (vt, rcV) = modRead64(&target, ptrtarget + 0x0)
-                        if rcV == 0, vt == expectVT {
-                            var (attr, rcA) = modRead64(&target, ptrtarget + 0xA0)
-                            var (inv, rcI) = modRead32(&target, ptrtarget + 0x260)
-                            foundEntities.append("\(label)@\(hx(scanAddr)) -> obj=\(hx(ptrtarget)) A0=\(hx(attr)) 260=\(hx(UInt64(inv))) rc=\(rcI)")
-                            break
+            if pawn != 0 {
+                let (ctorBuf, rcCtor) = modReadBulk(&target, pawn + 0xC80, 0x80)
+                if rcCtor == 0, ctorBuf.count >= 0x80 {
+                    let ca8 = rd32(ctorBuf, 0xCA8 - 0xC80)
+                    let cb0 = Float(bitPattern: rd32(ctorBuf, 0xCB0 - 0xC80))
+                    let cb4 = rd32(ctorBuf, 0xCB4 - 0xC80)
+                    let cb8 = Float(bitPattern: rd32(ctorBuf, 0xCB8 - 0xC80))
+                    let cbc = rd32(ctorBuf, 0xCBC - 0xC80)
+                    lines.append(String(format: "Pawn ctor: CA8=%u CB0=%.2f CB4=%u CB8=%.2f CBC=%u",
+                                        ca8, cb0, cb4, cb8, cbc))
+                }
+            }
+
+            // ---- scan Pawn/Controller/PlayerState pointers for UObjects with a
+            // main-image vtable, and check +0x10fc (cached attribute-set slot) ----
+            var ptrLines: [String] = []
+            var attrCandidates: [UInt64] = []
+            var attrSeen = Set<UInt64>()
+            func scanPointers(_ obj: UInt64, _ label: String, _ range: Int, _ limit: Int) {
+                guard obj != 0, ptrLines.count < 70 else { return }
+                var count = 0
+                for (addr, buf) in readChunks(obj, range) {
+                    let words = buf.count / 8
+                    for i in 0..<words {
+                        if count >= limit || ptrLines.count >= 70 { return }
+                        let v = rd64(buf, i * 8)
+                        guard isPtr(v) else { continue }
+                        let (vt, rcV) = modRead64(&target, v)
+                        guard rcV == 0, vt >= base, vt < base + size else { continue }
+                        let (raw10fc, rcA) = modRead64(&target, v + 0x10FC)
+                        var extra = "vt=+\(hx(vt - base))"
+                        if rcA == 0 && raw10fc != 0 {
+                            extra += " c10fc=\(hx(raw10fc))"
+                            if isPtr(raw10fc) {
+                                let (avt, rcAv) = modRead64(&target, raw10fc)
+                                if rcAv == 0, avt >= base, avt < base + size {
+                                    extra += " attrVT=+\(hx(avt - base))"
+                                    if !attrSeen.contains(raw10fc) {
+                                        attrSeen.insert(raw10fc)
+                                        attrCandidates.append(raw10fc)
+                                    }
+                                }
+                            }
+                        }
+                        ptrLines.append("  \(label)+\(hx(addr - obj)) -> \(hx(v)) \(extra)")
+                        count += 1
+                    }
+                }
+            }
+            if pawn != 0 { scanPointers(pawn, "pawn", 0x2000, 35) }
+            scanPointers(controller, "ctrl", 0x2000, 25)
+            if pstate != 0 { scanPointers(pstate, "ps", 0x1000, 15) }
+            if !ptrLines.isEmpty {
+                lines.append("ptr-scan:")
+                lines.append(contentsOf: ptrLines)
+            }
+
+            // ---- float scans: 100.0f / 1000.0f / 2000.0f ----
+            let floatPatterns: [(UInt32, String)] = [
+                (0x42C80000, "100"), (0x447A0000, "1000"), (0x44FA0000, "2000")
+            ]
+            func scanFloats(_ obj: UInt64, _ label: String, _ range: Int, _ maxHits: Int = 24) -> [String] {
+                guard obj != 0 else { return [] }
+                var hits: [String] = []
+                for (addr, buf) in readChunks(obj, range) {
+                    let words = buf.count / 4
+                    for i in 0..<words {
+                        let v = rd32(buf, i * 4)
+                        for (pat, name) in floatPatterns where v == pat {
+                            let off = (addr - obj) + UInt64(i * 4)
+                            hits.append("\(label)+\(hx(off))=\(name)f")
+                            if hits.count >= maxHits { return hits }
                         }
                     }
-                    scanAddr += 8
                 }
+                return hits
             }
-
-            // ---- scan entity memory for HP/Stamina-like floats (100.0 = 0x42C80000) ----
-            func scanEntityFloats(_ startObj: UInt64, _ label: String) {
-                guard startObj != 0 else { return }
-                var scanAddr: UInt64 = startObj
-                let hpFloat: UInt32 = 0x42C80000 // 100.0f
-                var found: [String] = []
-                while scanAddr < startObj + 0x2000 {
-                    var (val, rc) = modRead32(&target, scanAddr)
-                    if rc == 0, val == hpFloat {
-                        found.append("\(label)+\(hx(scanAddr - startObj)) = 100.0f")
-                    }
-                    scanAddr += 4
-                }
-                if !found.isEmpty {
-                    foundEntities.append(found.joined(separator: " | "))
-                }
-            }
-
             if pawn != 0 {
-                scanPointerChase(pawn, "pawn-ptr", 0x40000)
-                scanEntityFloats(pawn, "pawn")
+                let h = scanFloats(pawn, "pawn", 0x2000)
+                if !h.isEmpty { lines.append("floats: " + h.joined(separator: " | ")) }
             }
-            scanPointerChase(controller, "ctrl-ptr", 0x40000)
-            scanEntityFloats(controller, "ctrl")
+            let hCtrl = scanFloats(controller, "ctrl", 0x1000)
+            if !hCtrl.isEmpty { lines.append("floats: " + hCtrl.joined(separator: " | ")) }
             if pstate != 0 {
-                scanPointerChase(pstate, "ps-ptr", 0x40000)
-                scanEntityFloats(pstate, "ps")
+                let h = scanFloats(pstate, "ps", 0x1000)
+                if !h.isEmpty { lines.append("floats: " + h.joined(separator: " | ")) }
             }
-
-            if !foundEntities.isEmpty {
-                lines.append("entity-scan: \(foundEntities.joined(separator: " | "))")
+            // Deeper float scan around the Pawn ctor field block (+0xCA0..+0xF40).
+            if pawn != 0 {
+                let h = scanFloats(pawn + 0xC80, "pawn@C80", 0x2C0, 40)
+                if !h.isEmpty {
+                    let adjusted = h.map { $0.replacingOccurrences(of: "pawn@C80+", with: "pawn+") }
+                    lines.append("ctor-floats: " + adjusted.joined(separator: " | "))
+                }
+            }
+            // Candidate attribute-set object float scan (first 0x3000 bytes).
+            for (idx, cand) in attrCandidates.prefix(3).enumerated() {
+                let h = scanFloats(cand, "attr\(idx)", 0x3000, 40)
+                lines.append("attr\(idx)=\(hx(cand)) floats: " + (h.isEmpty ? "(none)" : h.joined(separator: " | ")))
             }
 
             self.finish(lines.joined(separator: "\n"))
@@ -853,4 +892,14 @@ func modRead32(_ target: inout pa_target_t, _ addr: UInt64) -> (UInt32, Int32) {
     var value: UInt32 = 0
     let rc = pr_read_buf(&target, addr, &value, 4)
     return (value, rc)
+}
+
+func modReadBulk(_ target: inout pa_target_t, _ addr: UInt64, _ len: Int) -> ([UInt8], Int32) {
+    guard addr != 0, len > 0 else { return ([], -99) }
+    var buf = [UInt8](repeating: 0, count: len)
+    let rc = buf.withUnsafeMutableBytes { raw -> Int32 in
+        guard let p = raw.baseAddress else { return -98 }
+        return pr_read_buf(&target, addr, p, len)
+    }
+    return (buf, rc)
 }
