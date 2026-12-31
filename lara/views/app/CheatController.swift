@@ -33,9 +33,10 @@ final class CheatController: ObservableObject {
     private let slotHealth: UInt64 = 241
     private let slotStamina: UInt64 = 322
     private let slotIsInvincible: UInt64 = 533
-    // Damage/Attack result dibatasi di bawah 2 miliar (limit integer 32-bit)
-    // supaya damage tetap brutal tapi tidak overflow/aneh di game.
-    private let maxDamageValue: Float = 2_000_000_000
+    // Effective attack dibatasi 1 miliar supaya setelah dikali multiplier
+    // skill game, final damage tetap di bawah 2 miliar dan tidak overflow
+    // (x5.000.000 yang mentok 2 miliar bikin damage harder hunt tidak keluar).
+    private let maxDamageValue: Float = 1_000_000_000
 
     // ArashiAttributeComponent factor array at attrSet+0x3F0.
     // EArashiAttributeFactor: 1..4 = AttackCharacter/Weapon/Armor/ArtifactBasis,
@@ -378,6 +379,32 @@ final class CheatController: ObservableObject {
         return (ok, detail)
     }
 
+    // Snapshot wrapper combat (pawn+0x5F8 -> +0x400/+0x408) bisa sudah
+    // kebentuk sebelum reacquire selesai dan nyimpen factor lama. Paksa
+    // factor snapshot ikut scale target biar damage tetap jalan di hunt susah.
+    private func syncScaledSnapshot(_ target: inout pa_target_t, pawn: UInt64, scale: Float) -> Bool {
+        guard gBaseAttackFactors.count == attackFactorIndices.count else { return false }
+        let (comp, rcComp) = modRead64(&target, pawn + 0x5F8)
+        guard rcComp == 0, isPtr(comp) else { return true }
+        var ok = true
+        for off: UInt64 in [0x400, 0x408] {
+            let (snap, rcSnap) = modRead64(&target, comp + off)
+            guard rcSnap == 0, isPtr(snap) else { continue }
+            for (i, idx) in attackFactorIndices.enumerated() {
+                let targetVal = min(gBaseAttackFactors[i] * scale, maxDamageValue)
+                let (cur, rcCur) = readSnapAttrRC(&target, snap, idx)
+                let tol = max(0.01, abs(targetVal) * 0.005)
+                if rcCur == 0, let cur, abs(cur - targetVal) <= tol { continue }
+                let rc = writeSnapAttrRC(&target, snap, idx, targetVal)
+                let (back, rcBack) = readSnapAttrRC(&target, snap, idx)
+                if rc != 0 || rcBack != 0 || back == nil || abs((back ?? 0) - targetVal) > tol {
+                    ok = false
+                }
+            }
+        }
+        return ok
+    }
+
     private func logApplyErrorOnce(_ text: String) {
         guard text != lastApplyError else { return }
         lastApplyError = text
@@ -509,11 +536,16 @@ final class CheatController: ObservableObject {
             if invincibleFlagOn {
                 captureInvincibleOriginals(&target, pawn: pawn, attrSet: attrSet)
             }
+            var snapForLog: UInt64 = 0
             if damage2xEnabled {
                 let snapshot = resolveSnapshot(&target, pawn: pawn)
+                snapForLog = snapshot
                 captureDamageBase(&target, attrSet: attrSet, snapshot: snapshot)
             }
-            setStatus("[Cheat] reacquire setelah loading: pawn \(hex(oldPawn)) -> \(hex(pawn)), attrSet \(hex(oldAttrSet)) -> \(hex(attrSet)); cheat diaktifkan ulang")
+            let reScale = effectiveDamageScale(for: gDamageMultiplier)
+            let reAtk = min(gBaseAttack * reScale, maxDamageValue)
+            let baseFactorSum = gBaseAttackFactors.reduce(0, +)
+            setStatus("[Cheat] reacquire setelah loading: pawn \(hex(oldPawn)) -> \(hex(pawn)), attrSet \(hex(oldAttrSet)) -> \(hex(attrSet)); baseAttack=\(fmt(gBaseAttack)) baseFactorSum=\(fmt(baseFactorSum)) scale=\(fmt(reScale)) scaledAttack=\(fmt(reAtk)) snapshot=\(hex(snapForLog)); cheat diaktifkan ulang")
         } else if lastPawn == 0 {
             lastPawn = pawn
             lastAttrSet = attrSet
@@ -555,6 +587,7 @@ final class CheatController: ObservableObject {
             gAppliedDamageScale = scale
             let scaledAttack = min(gBaseAttack * scale, maxDamageValue)
             if writeAttrRC(&target, attrSet, slotAttack, scaledAttack) != 0 { writeFailed = true }
+            if !syncScaledSnapshot(&target, pawn: pawn, scale: scale) { writeFailed = true }
         }
 
         if writeFailed {

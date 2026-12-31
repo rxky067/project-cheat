@@ -146,7 +146,7 @@ struct ModMenuView: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Damage x\(cheat.damageMultiplier)")
-                        Text("Factor combat F1–F5 + Attack[1] dikali \(cheat.damageMultiplier) tiap 50ms, effective attack cap ≤ 2.000.000.000 (balik saat OFF).")
+                        Text("Factor combat F1–F5 + Attack[1] dikali \(cheat.damageMultiplier) tiap 50ms, effective attack cap ≤ 1.000.000.000 biar final damage ≤ 2.000.000.000 (balik saat OFF).")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -557,7 +557,7 @@ struct ModMenuView: View {
 
             func hx(_ v: UInt64) -> String { "0x" + String(v, radix: 16) }
             var lines: [String] = []
-            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=80")
+            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=81")
 
             let gworldAddr = base + 0xCE4F450
             let (gworldRaw, rcGW) = modRead64(&target, gworldAddr)
