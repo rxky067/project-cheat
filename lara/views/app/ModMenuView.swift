@@ -66,6 +66,7 @@ struct ModMenuView: View {
     let onTargetLost: () -> Void
 
     @ObservedObject private var store = ModMenuStore.shared
+    @ObservedObject private var cheat = CheatController.shared
     @State private var isBusy = false
     @State private var showAdd = false
     @State private var name = ""
@@ -150,6 +151,45 @@ struct ModMenuView: View {
                     }
                 }
                 .disabled(isBusy)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Cheat Cepat")
+                        .font(.caption).bold()
+                    HStack(spacing: 8) {
+                        Button {
+                            cheat.directToggle(1, pid: pid, expectedProc: expectedProc)
+                        } label: {
+                            Label(cheat.invincibleOn ? "Invincible: ON" : "Invincible: OFF", systemImage: "shield")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isBusy)
+
+                        Button {
+                            cheat.directToggle(4, pid: pid, expectedProc: expectedProc)
+                        } label: {
+                            Label(cheat.unlimitedStaminaOn ? "Stamina: ON" : "Stamina: MAX", systemImage: "figure.run")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isBusy)
+                    }
+                    HStack(spacing: 8) {
+                        Button {
+                            cheat.directToggle(5, pid: pid, expectedProc: expectedProc)
+                        } label: {
+                            Label(cheat.damage2xOn ? "Damage: 2x" : "Damage: 1x", systemImage: "bolt")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isBusy)
+
+                        Button {
+                            cheat.directToggle(6, pid: pid, expectedProc: expectedProc)
+                        } label: {
+                            Label(cheat.teleportOn ? "Teleport: ON" : "Teleport: OFF", systemImage: "location")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isBusy)
+                    }
+                }
 
                 Divider()
 
@@ -241,6 +281,10 @@ struct ModMenuView: View {
         .onAppear { store.syncRuntime(proc: expectedProc) }
         .onChange(of: expectedProc) { newProc in
             store.syncRuntime(proc: newProc)
+        }
+        .onChange(of: cheat.logTick) { _ in
+            let line = cheat.status.replacingOccurrences(of: "\n", with: " | ")
+            appendLog("[Cheat] \(line)")
         }
     }
 

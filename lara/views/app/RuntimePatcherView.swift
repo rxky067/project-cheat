@@ -10,7 +10,6 @@ struct RuntimePatcherView: View {
     @State private var anogsMode: Int = 0
     @State private var log: String = ""
     @State private var isBusy: Bool = false
-    @ObservedObject private var cheat = CheatController.shared
 
     var body: some View {
         ScrollView {
@@ -111,47 +110,6 @@ struct RuntimePatcherView: View {
                     }
                 }
 
-                GroupBox(label: Label("Cheat", systemImage: "bolt.fill")) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Aktif langsung tanpa panel overlay. Butuh Attach Game dulu.")
-                            .font(.caption).foregroundColor(.secondary)
-                        HStack(spacing: 8) {
-                            Button {
-                                cheat.directToggle(1, pid: targetPid, expectedProc: attachedProc)
-                            } label: {
-                                Label(cheat.invincibleOn ? "Invincible: ON" : "Invincible: OFF", systemImage: "shield")
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(!attached || isBusy)
-
-                            Button {
-                                cheat.directToggle(4, pid: targetPid, expectedProc: attachedProc)
-                            } label: {
-                                Label(cheat.unlimitedStaminaOn ? "Stamina: ON" : "Stamina: MAX", systemImage: "figure.run")
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(!attached || isBusy)
-                        }
-                        HStack(spacing: 8) {
-                            Button {
-                                cheat.directToggle(5, pid: targetPid, expectedProc: attachedProc)
-                            } label: {
-                                Label(cheat.damage2xOn ? "Damage: 2x" : "Damage: 1x", systemImage: "bolt")
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(!attached || isBusy)
-
-                            Button {
-                                cheat.directToggle(6, pid: targetPid, expectedProc: attachedProc)
-                            } label: {
-                                Label(cheat.teleportOn ? "Teleport: ON" : "Teleport: OFF", systemImage: "location")
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(!attached || isBusy)
-                        }
-                    }
-                }
-
                 GroupBox(label: Label("Log", systemImage: "doc.text")) {
                     ScrollView {
                         Text(log.isEmpty ? "(empty)" : log)
@@ -183,10 +141,6 @@ struct RuntimePatcherView: View {
             .padding()
         }
         .navigationTitle("Runtime Patcher")
-        .onChange(of: cheat.logTick) { _ in
-            let line = cheat.status.replacingOccurrences(of: "\n", with: " | ")
-            appendLog("[Cheat] \(line)")
-        }
     }
 
     private func appendLog(_ s: String) {
