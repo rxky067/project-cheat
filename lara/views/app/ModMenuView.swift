@@ -542,7 +542,7 @@ struct ModMenuView: View {
 
             func hx(_ v: UInt64) -> String { "0x" + String(v, radix: 16) }
             var lines: [String] = []
-            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=68")
+            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=69")
 
             let gworldAddr = base + 0xCE4F450
             let (gworld, rcGW) = modRead64(&target, gworldAddr)

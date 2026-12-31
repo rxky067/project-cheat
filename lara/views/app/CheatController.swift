@@ -307,17 +307,40 @@ final class CheatController: ObservableObject {
 
     // Attribute set on device log: pawn+0xFA0 -> component -> +0xD8 = attrSet,
     // slots at attrSet + 0x1ED8 + slot*4. Fallback to pawn+0xD8.
+    private func attrSetUsable(_ target: inout pa_target_t, _ attrSet: UInt64) -> Bool {
+        guard attrSet != 0 else { return false }
+        // Kalau pointer salah/lazy, read bisa balik 0 semua. Cek slot yang normalnya > 0.
+        let probes = [slotMaxHealth, slotAttack, slotStaminaMax, slotHealth]
+        for slot in probes {
+            if let v = readAttr(&target, attrSet, slot), v.isFinite, v > 0 { return true }
+        }
+        return false
+    }
+
     private func resolveAttrSetInfo(_ target: inout pa_target_t, pawn: UInt64) -> (UInt64, String) {
+        var candidates: [(UInt64, String)] = []
         let (comp, rc1) = modRead64(&target, pawn + 0xFA0)
         var detail = "pawn+0xFA0=\(hex(comp)) rc=\(rc1)"
         if rc1 == 0, isPtr(comp) {
             let (a, rc2) = modRead64(&target, comp + 0xD8)
             detail += " -> comp+0xD8=\(hex(a)) rc=\(rc2)"
-            if rc2 == 0, isPtr(a) { return (a, detail) }
+            if rc2 == 0, isPtr(a) { candidates.append((a, "comp+0xD8")) }
         }
-        let (a, rc3) = modRead64(&target, pawn + 0xD8)
-        detail += " | fallback pawn+0xD8=\(hex(a)) rc=\(rc3)"
-        if rc3 == 0, isPtr(a) { return (a, detail) }
+        let (a2, rc3) = modRead64(&target, pawn + 0xD8)
+        detail += " | pawn+0xD8=\(hex(a2)) rc=\(rc3)"
+        if rc3 == 0, isPtr(a2), !candidates.contains(where: { $0.0 == a2 }) {
+            candidates.append((a2, "pawn+0xD8"))
+        }
+        for (addr, label) in candidates {
+            if attrSetUsable(&target, addr) {
+                detail += " | PILIH \(label)=\(hex(addr))"
+                return (addr, detail)
+            }
+        }
+        if let first = candidates.first {
+            detail += " | fallback \(first.1)=\(hex(first.0)) (belum ada nilai > 0)"
+            return (first.0, detail)
+        }
         return (0, detail)
     }
 
