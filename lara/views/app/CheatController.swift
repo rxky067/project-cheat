@@ -35,6 +35,7 @@ final class CheatController: ObservableObject {
     private let queue = DispatchQueue(label: "com.roooot.lara.cheat")
     private var timer: DispatchSourceTimer?
     private var keepAliveHeld = false
+    private var sessionKeepAlive = false
     private var targetPid: Int32 = 0
     private var expectedProc: UInt64 = 0
     private var invincibleFlagOn = false
@@ -64,8 +65,10 @@ final class CheatController: ObservableObject {
     }
 
     // Checked by laramgr.suspendForBackground on the main thread.
+    // Sekali sesi cheat dipakai, tetap pegang carrier + RemoteCall sampai app ditutup.
+    // Tujuannya biar toggle OFF tidak memicu teardown carrier yang bikin iPhone restart.
     var keepRemoteAliveForCheats: Bool {
-        hasActiveCheat
+        sessionKeepAlive || hasActiveCheat
     }
 
     private func readFloatLE(_ buf: [UInt8], _ off: Int) -> Float {
@@ -106,6 +109,7 @@ final class CheatController: ObservableObject {
     }
 
     private func ensureKeepAlive() {
+        sessionKeepAlive = true
         if !kaenabled {
             toggleka()
             if kaenabled { keepAliveHeld = true }
@@ -127,10 +131,9 @@ final class CheatController: ObservableObject {
         } else {
             timer?.cancel()
             timer = nil
-            if keepAliveHeld {
-                keepAliveHeld = false
-                if kaenabled { toggleka() }
-            }
+            // Tunggu callback timer yang mungkin masih jalan sebelum carrier boleh disentuh.
+            queue.sync {}
+            // Jangan matikan audio keepalive / carrier saat OFF; biarkan sesi tetap hidup.
         }
     }
 
