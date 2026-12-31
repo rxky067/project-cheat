@@ -13,7 +13,10 @@ final class CheatController: ObservableObject {
     @Published var invincibleOn = false
     @Published var unlimitedStaminaOn = false
     @Published var damage2xOn = false
+    @Published var damageMultiplier = 2
     @Published var teleportOn = false
+
+    static let damageMultiplierOptions = [2, 4, 6, 8, 10]
 
     // Attribute slot indices from runtime FName table (codever=59 log):
     // Attack[1], Defence[2], MaxHealth[3], AffinityRate[6],
@@ -48,6 +51,7 @@ final class CheatController: ObservableObject {
     private var healthOriginal: Float?
     private var unlimitedStaminaEnabled = false
     private var damage2xEnabled = false
+    private var gDamageMultiplier = 2
     private var teleportEnabled = false
     private var gBaseAttack: Float = 0
     private var gBaseSnapshotAttack: Float = 0
@@ -128,8 +132,33 @@ final class CheatController: ObservableObject {
                 self.invincibleOn = self.invincibleFlagOn
                 self.unlimitedStaminaOn = self.unlimitedStaminaEnabled
                 self.damage2xOn = self.damage2xEnabled
+                self.damageMultiplier = self.gDamageMultiplier
                 self.teleportOn = self.teleportEnabled
                 self.syncRuntime()
+            }
+        }
+    }
+
+    func setDamageMultiplier(_ value: Int, pid: Int32, expectedProc: UInt64) {
+        guard Self.damageMultiplierOptions.contains(value) else { return }
+        guard pid > 0, expectedProc != 0 else {
+            setStatus("[Cheat] RESULT: GAGAL - Attach game dulu.")
+            return
+        }
+        self.targetPid = pid
+        self.expectedProc = expectedProc
+        ensureKeepAlive()
+        queue.async { [weak self] in
+            guard let self else { return }
+            let oldMultiplier = self.gDamageMultiplier
+            self.gDamageMultiplier = value
+            DispatchQueue.main.async {
+                self.damageMultiplier = value
+            }
+            if self.damage2xEnabled {
+                self.applyDamageMultiplierChange(from: oldMultiplier, to: value)
+            } else {
+                self.setStatus("[Damage x\(value)] dipilih (toggle OFF; aktifkan toggle untuk pakai x\(value))")
             }
         }
     }
@@ -237,9 +266,10 @@ final class CheatController: ObservableObject {
         let tol = max(1.0, atk * 0.05)
         if snapshot != 0, let snapAtk = readSnapAttr(&target, snapshot, slotAttack) {
             let matchesBase = abs(snapAtk - atk) <= tol
-            let matchesDoubled = abs(snapAtk - atk * 2.0) <= max(1.0, atk * 0.10)
+            let scaled = atk * Float(gDamageMultiplier)
+            let matchesScaled = abs(snapAtk - scaled) <= max(1.0, atk * 0.10)
             gBaseSnapshotAttack = matchesBase ? snapAtk : atk
-            gSnapshotAttackValid = matchesBase || matchesDoubled
+            gSnapshotAttackValid = matchesBase || matchesScaled
         } else {
             gBaseSnapshotAttack = atk
             gSnapshotAttackValid = false
@@ -367,7 +397,8 @@ final class CheatController: ObservableObject {
 
         if damage2xEnabled, gBaseAttack > 0 {
             // Mode normal ab4b9fe: cukup attrSet Attack[1]; snapshot tidak disentuh.
-            if writeAttrRC(&target, attrSet, slotAttack, gBaseAttack * 2.0) != 0 { writeFailed = true }
+            let scaledAttack = gBaseAttack * Float(gDamageMultiplier)
+            if writeAttrRC(&target, attrSet, slotAttack, scaledAttack) != 0 { writeFailed = true }
         }
 
         if writeFailed {
@@ -757,10 +788,80 @@ final class CheatController: ObservableObject {
         setStatus(lines.joined(separator: "\n"))
     }
 
+    private func applyDamageMultiplierChange(from oldMultiplier: Int, to newMultiplier: Int) {
+        var lines: [String] = []
+        lines.append("[Damage x\(newMultiplier) ganti saat ON (sebelumnya x\(oldMultiplier))]")
+
+        let attached = attachGameDetailed()
+        lines.append("step1 \(attached.step)")
+        if let err = attached.error {
+            lines.append("RESULT: GAGAL - \(err)")
+            setStatus(lines.joined(separator: "\n"))
+            return
+        }
+        var target = attached.target
+        let base = attached.base
+
+        let resolved = resolvePawnForToggle(&target, base: base)
+        guard let pawn = resolved.pawn else {
+            lines.append("step2 resolve pawn GAGAL: \(resolved.error ?? "unknown")")
+            lines.append("RESULT: GAGAL - pawn tidak ketemu")
+            setStatus(lines.joined(separator: "\n"))
+            return
+        }
+        lastController = resolved.controller
+        if resolved.gameInstance != 0 { lastGameInstance = resolved.gameInstance }
+        lines.append("step2 pawn controller=\(hex(resolved.controller)) gameInstance=\(hex(resolved.gameInstance)) pawn=\(hex(pawn))")
+
+        let attr = resolveAttrSetInfo(&target, pawn: pawn)
+        let attrSet = attr.0
+        lines.append("step3 attrSet \(attr.1)")
+        guard attrSet != 0 else {
+            lines.append("RESULT: GAGAL - attrSet tidak ketemu")
+            setStatus(lines.joined(separator: "\n"))
+            return
+        }
+
+        let currentAtk = readAttr(&target, attrSet, slotAttack)
+        lines.append("step4 baca Attack[1] sekarang=\(fmt(currentAtk)) base tersimpan=\(fmt(gBaseAttack))")
+        if gBaseAttack <= 0 {
+            if let currentAtk, currentAtk > 0 {
+                let oldScale = Float(max(1, oldMultiplier))
+                gBaseAttack = currentAtk / oldScale
+                lines.append("step4b base Attack dipulihkan dari Attack sekarang / x\(oldMultiplier)=\(fmt(gBaseAttack))")
+            } else {
+                lines.append("RESULT: GAGAL - base Attack tidak tersedia")
+                setStatus(lines.joined(separator: "\n"))
+                return
+            }
+        }
+
+        let targetAttack = gBaseAttack * Float(newMultiplier)
+        let rcAttr = writeAttrRC(&target, attrSet, slotAttack, targetAttack)
+        let backAttr = readAttr(&target, attrSet, slotAttack)
+        lines.append("step5 tulis attrSet Attack[1]=\(fmt(gBaseAttack)) x \(newMultiplier) = \(fmt(targetAttack)) rc=\(rcAttr) readback=\(fmt(backAttr))")
+
+        lastPawn = pawn
+        if rcAttr == 0 {
+            lastAttrSet = attrSet
+        } else {
+            lastAttrSet = 0
+            pendingPawn = 0
+            pendingAttrSet = 0
+            lines.append("step5b write gagal; timer akan reacquire pawn/attrSet")
+        }
+        let tol = max(1.0, targetAttack * 0.05)
+        let ok = rcAttr == 0 && backAttr != nil && abs((backAttr ?? 0) - targetAttack) <= tol
+        lines.append("step6 timer 150ms reassert attrSet Attack[1]=base x \(newMultiplier)")
+        lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(newMultiplier) ON (Attack[1] \(fmt(gBaseAttack)) -> \(fmt(targetAttack)))")
+        setStatus(lines.joined(separator: "\n"))
+    }
+
     private func toggleDamage2x() {
         var lines: [String] = []
         let turningOn = !damage2xEnabled
-        lines.append("[Damage 2x \(turningOn ? "ON" : "OFF")]")
+        let multiplier = gDamageMultiplier
+        lines.append("[Damage x\(multiplier) \(turningOn ? "ON" : "OFF")]")
 
         let attached = attachGameDetailed()
         lines.append("step1 \(attached.step)")
@@ -812,21 +913,24 @@ final class CheatController: ObservableObject {
             }
             gBaseAttack = atk
             gBaseSnapshotAttack = (snapAtk ?? 0) > 0 ? (snapAtk ?? atk) : atk
-            let snapMatches = snapAtk != nil && abs((snapAtk ?? 0) - atk) <= max(1.0, atk * 0.05)
-            gSnapshotAttackValid = snapshot != 0 && snapMatches
+            let scaledAtk = atk * Float(multiplier)
+            let snapMatchesBase = snapAtk != nil && abs((snapAtk ?? 0) - atk) <= max(1.0, atk * 0.05)
+            let snapMatchesScaled = snapAtk != nil && abs((snapAtk ?? 0) - scaledAtk) <= max(1.0, atk * 0.10)
+            gSnapshotAttackValid = snapshot != 0 && (snapMatchesBase || snapMatchesScaled)
 
-            let rcAttr = writeAttrRC(&target, attrSet, slotAttack, atk * 2.0)
+            let rcAttr = writeAttrRC(&target, attrSet, slotAttack, scaledAtk)
             let backAttr = readAttr(&target, attrSet, slotAttack)
-            lines.append("step6 tulis attrSet Attack[1]=\(fmt(atk * 2.0)) rc=\(rcAttr) readback=\(fmt(backAttr))")
+            lines.append("step6 tulis attrSet Attack[1]=\(fmt(atk)) x \(multiplier) = \(fmt(scaledAtk)) rc=\(rcAttr) readback=\(fmt(backAttr))")
 
             lines.append("step7 snapshot Attack[1]=\(fmt(snapAtk)) (tidak ditulis; mode aman ab4b9fe cukup attrSet)")
             damage2xEnabled = true
             lastPawn = pawn
             lastAttrSet = attrSet
-            let attrOk = rcAttr == 0 && (backAttr ?? 0) > atk * 1.5
+            let tol = max(1.0, scaledAtk * 0.05)
+            let attrOk = rcAttr == 0 && backAttr != nil && abs((backAttr ?? 0) - scaledAtk) <= tol
             let ok = attrOk
-            lines.append("step8 timer 150ms akan reassert attrSet Attack[1] saja")
-            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage 2x ON (Attack[1] \(fmt(atk)) -> \(fmt(atk * 2.0)))")
+            lines.append("step8 timer 150ms akan reassert attrSet Attack[1]=base x \(multiplier) saja")
+            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(multiplier) ON (Attack[1] \(fmt(atk)) -> \(fmt(scaledAtk)))")
         } else {
             let baseAtk = gBaseAttack > 0 ? gBaseAttack : (atk ?? 0)
             let baseSnap = gBaseSnapshotAttack > 0 ? gBaseSnapshotAttack : baseAtk
@@ -839,7 +943,7 @@ final class CheatController: ObservableObject {
             gSnapshotAttackValid = false
             _ = baseSnap
             let ok = rcAttr == 0
-            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage 2x OFF")
+            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(multiplier) OFF")
         }
         setStatus(lines.joined(separator: "\n"))
     }

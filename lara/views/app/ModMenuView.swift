@@ -145,12 +145,27 @@ struct ModMenuView: View {
                     }
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Damage 2x")
-                        Text("Attack[1] attrSet dikali 2 tiap 150ms (balik saat OFF).")
+                        Text("Damage x\(cheat.damageMultiplier)")
+                        Text("Attack[1] attrSet dikali \(cheat.damageMultiplier) tiap 150ms (balik saat OFF).")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
                 }
+                .disabled(isBusy)
+
+                Picker("Multiplier damage", selection: Binding(
+                    get: { cheat.damageMultiplier },
+                    set: { newValue in
+                        if newValue != cheat.damageMultiplier {
+                            cheat.setDamageMultiplier(newValue, pid: pid, expectedProc: expectedProc)
+                        }
+                    }
+                )) {
+                    ForEach(CheatController.damageMultiplierOptions, id: \.self) { value in
+                        Text("x\(value)").tag(value)
+                    }
+                }
+                .pickerStyle(.segmented)
                 .disabled(isBusy)
 
                 Toggle(isOn: Binding(
@@ -542,7 +557,7 @@ struct ModMenuView: View {
 
             func hx(_ v: UInt64) -> String { "0x" + String(v, radix: 16) }
             var lines: [String] = []
-            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=75")
+            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=76")
 
             let gworldAddr = base + 0xCE4F450
             let (gworldRaw, rcGW) = modRead64(&target, gworldAddr)
