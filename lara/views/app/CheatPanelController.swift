@@ -179,16 +179,16 @@ final class CheatPanelController: ObservableObject {
         guard rc == 0, attrSet != 0 else { return }
 
         if unlimitedStaminaEnabled {
-            let maxAddr = attrSet + 0x1ed8 + 7 * 4
+            let maxAddr = attrSet + UInt64(0x1ed8 + 7 * 4)
             let (buf, rcB) = modReadBulk(&target, maxAddr, 4)
             if rcB == 0, buf.count >= 4 {
                 var maxV = readFloatLE(buf, 0)
-                _ = pr_write_buf(&target, attrSet + 0x1ed8 + 6 * 4, &maxV, 4)
+                _ = pr_write_buf(&target, attrSet + UInt64(0x1ed8 + 6 * 4), &maxV, 4)
             }
         }
 
         if damage2xEnabled {
-            let hAddr = attrSet + 0x1ed8 + 1 * 4
+            let hAddr = attrSet + UInt64(0x1ed8 + 1 * 4)
             let (buf, rcB) = modReadBulk(&target, hAddr, 4)
             if rcB == 0, buf.count >= 4 {
                 let h = readFloatLE(buf, 0)
@@ -216,6 +216,23 @@ final class CheatPanelController: ObservableObject {
             self.status = "Panel ditutup. Kembali ke lara untuk bersihkan."
             laramgr.shared.logmsg("[CheatPanel] closed from overlay; keepalive held until foreground")
         }
+    }
+
+    private func setStatus(_ text: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.status = text
+        }
+        laramgr.shared.logmsg("[CheatPanel] \(text.replacingOccurrences(of: "\n", with: " | "))")
+        if let proc = laramgr.shared.sbProc {
+            let rawProc = Unmanaged.passUnretained(proc).toOpaque()
+            text.withCString { ptr in
+                _ = cy_cheatpanel_set_status(rawProc, ptr)
+            }
+        }
+    }
+
+    private func hex(_ value: UInt64) -> String {
+        "0x" + String(value, radix: 16)
     }
 
     private func attachGame() -> (pa_target_t, UInt64)? {
@@ -315,7 +332,7 @@ final class CheatPanelController: ObservableObject {
 
         // From log analysis: slot 6 = Stamina, slot 7 = likely StaminaMax
         // Read Stamina at attrSet + 0x1ed8 + 6*4
-        let staminaOffset = 0x1ed8 + 6 * 4
+        let staminaOffset: UInt64 = 0x1ed8 + 6 * 4
         let staminaAddr = attrSet + staminaOffset
         let (staminaBuf, rcBulk) = modReadBulk(&target, staminaAddr, 4)
         guard rcBulk == 0, staminaBuf.count >= 4 else {
@@ -325,7 +342,7 @@ final class CheatPanelController: ObservableObject {
         let currentStamina = readFloatLE(staminaBuf, 0)
 
         // Read MaxStamina at attrSet + 0x1ed8 + 7*4
-        let maxStaminaOffset = 0x1ed8 + 7 * 4
+        let maxStaminaOffset: UInt64 = 0x1ed8 + 7 * 4
         let maxStaminaAddr = attrSet + maxStaminaOffset
         let (maxStaminaBuf, rcMaxBulk) = modReadBulk(&target, maxStaminaAddr, 4)
         guard rcMaxBulk == 0, maxStaminaBuf.count >= 4 else {
@@ -365,7 +382,7 @@ final class CheatPanelController: ObservableObject {
             return
         }
 
-        let healthOffset = 0x1ed8 + 1 * 4
+        let healthOffset: UInt64 = 0x1ed8 + 1 * 4
         let healthAddr = attrSet + healthOffset
         let (healthBuf, rcHealth) = modReadBulk(&target, healthAddr, 4)
         guard rcHealth == 0, healthBuf.count >= 4 else {
@@ -374,7 +391,7 @@ final class CheatPanelController: ObservableObject {
         }
         let currentHealth = readFloatLE(healthBuf, 0)
 
-        let maxHealthOffset = 0x1ed8 + 2 * 4
+        let maxHealthOffset: UInt64 = 0x1ed8 + 2 * 4
         let maxHealthAddr = attrSet + maxHealthOffset
         let (maxHealthBuf, rcMaxHealth) = modReadBulk(&target, maxHealthAddr, 4)
         guard rcMaxHealth == 0, maxHealthBuf.count >= 4 else {
