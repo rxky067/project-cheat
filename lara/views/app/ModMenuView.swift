@@ -542,7 +542,7 @@ struct ModMenuView: View {
 
             func hx(_ v: UInt64) -> String { "0x" + String(v, radix: 16) }
             var lines: [String] = []
-            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=73")
+            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=74")
 
             let gworldAddr = base + 0xCE4F450
             let (gworldRaw, rcGW) = modRead64(&target, gworldAddr)
@@ -568,6 +568,16 @@ struct ModMenuView: View {
                 lines.append("GWorld resolved=\(hx(gworld)) GameInstance @+1F8=\(hx(gi)) rc=\(rcGI)")
             } else {
                 lines.append("GWorld resolved=0 (semua kandidat high-bit gagal)")
+                let cachedGI = CheatController.shared.cachedGameInstance
+                if cachedGI != 0 {
+                    let (candLp, rcLp) = modRead64(&target, cachedGI + 0x38)
+                    lines.append("pakai cached GameInstance=\(hx(cachedGI)) LocalPlayers=\(hx(candLp)) rc=\(rcLp)")
+                    if rcLp == 0 {
+                        gi = cachedGI
+                        rcGI = 0
+                        gworld = cachedGI
+                    }
+                }
             }
             guard gworld != 0, rcGI == 0, gi != 0 else {
                 self.finish(lines.joined(separator: "\n"))

@@ -75,6 +75,8 @@ final class CheatController: ObservableObject {
         sessionKeepAlive || hasActiveCheat
     }
 
+    var cachedGameInstance: UInt64 { lastGameInstance }
+
     // Pause timer cheat selama app background / carrier sedang di-suspend.
     // Saat pause, tunggu callback timer yang sedang jalan selesai dulu supaya
     // carrier tidak ditutup di tengah read/write.
@@ -92,6 +94,13 @@ final class CheatController: ObservableObject {
             | (UInt32(buf[off + 2]) << 16)
             | (UInt32(buf[off + 3]) << 24)
         return Float(bitPattern: bits)
+    }
+
+    private func readU64LE(_ buf: [UInt8], _ off: Int) -> UInt64 {
+        guard buf.count >= off + 8 else { return 0 }
+        var v: UInt64 = 0
+        for j in 0..<8 { v |= UInt64(buf[off + j]) << UInt64(8 * j) }
+        return v
     }
 
     func directToggle(_ command: Int, pid: Int32, expectedProc: UInt64) {
@@ -284,9 +293,17 @@ final class CheatController: ObservableObject {
                 }
             }
         }
-        let attrSet = resolveAttrSet(&target, pawn: pawn)
+        var attrSet: UInt64 = 0
+        var attrDetail = ""
+        if pawn == lastPawn, lastAttrSet != 0, attrSetUsable(&target, lastAttrSet) {
+            attrSet = lastAttrSet
+        } else {
+            let attr = resolveAttrSetInfo(&target, pawn: pawn)
+            attrSet = attr.0
+            attrDetail = attr.1
+        }
         guard attrSet != 0 else {
-            logApplyErrorOnce("attrSet belum ketemu saat reapply pawn=\(hex(pawn))")
+            logApplyErrorOnce("attrSet belum ketemu saat reapply pawn=\(hex(pawn)): \(attrDetail)")
             return
         }
         lastApplyError = ""
@@ -391,12 +408,58 @@ final class CheatController: ObservableObject {
                 return (addr, detail)
             }
         }
+        // Fallback setelah loading: scan pointer fields di pawn buat cari
+        // attrSet baru (langsung atau lewat komponen +0xD8).
+        let scanned = scanPawnForAttrSet(&target, pawn: pawn)
+        if scanned.0 != 0 {
+            detail += " | PILIH \(scanned.1)"
+            return (scanned.0, detail)
+        }
         if let first = candidates.first {
             detail += " | kandidat \(first.1)=\(hex(first.0)) belum punya nilai > 0 (tunggu retry)"
         } else {
             detail += " | tidak ada kandidat attrSet"
         }
         return (0, detail)
+    }
+
+    private func attrSetLooksReal(_ target: inout pa_target_t, _ attrSet: UInt64) -> Bool {
+        guard isPtr(attrSet) else { return false }
+        let probes = [slotMaxHealth, slotAttack, slotStaminaMax, slotHealth]
+        var good = 0
+        for slot in probes {
+            if let v = readAttr(&target, attrSet, slot), v.isFinite, v > 0, v < 1.0e9 { good += 1 }
+        }
+        return good >= 3
+    }
+
+    private func scanPawnForAttrSet(_ target: inout pa_target_t, pawn: UInt64) -> (UInt64, String) {
+        guard pawn != 0 else { return (0, "scan pawn=0") }
+        let total = 0x1400
+        var off = 0
+        while off < total {
+            let sz = min(0x400, total - off)
+            let (buf, rc) = modReadBulk(&target, pawn + UInt64(off), sz)
+            if rc == 0, buf.count == sz {
+                var i = 0
+                while i + 8 <= sz {
+                    let v = readU64LE(buf, i)
+                    if isPtr(v) {
+                        if attrSetLooksReal(&target, v) {
+                            return (v, "scan pawn+\(hex(UInt64(off + i))) direct=\(hex(v))")
+                        }
+                        let (a, rcA) = modRead64(&target, v + 0xD8)
+                        if rcA == 0, isPtr(a), attrSetLooksReal(&target, a) {
+                            return (a, "scan pawn+\(hex(UInt64(off + i))) -> +D8=\(hex(a))")
+                        }
+                    }
+                    i += 8
+                }
+            }
+            off += sz
+        }
+        return (0, "scan pawn tidak ketemu attrSet")
+    }
     }
 
     private func resolveSnapshot(_ target: inout pa_target_t, pawn: UInt64) -> UInt64 {
