@@ -4,7 +4,7 @@ import Combine
 import Darwin
 
 // Direct in-process cheat toggles for the attached game process.
-// Driven from the Runtime Patcher UI; no SpringBoard overlay/window.
+// Driven from the Mod Menu UI; no SpringBoard overlay/window.
 final class CheatController: ObservableObject {
     static let shared = CheatController()
 
@@ -15,6 +15,18 @@ final class CheatController: ObservableObject {
     @Published var damage2xOn = false
     @Published var teleportOn = false
 
+    // Attribute slot indices from runtime FName table (codever=59 log):
+    // Attack[1], Defence[2], MaxHealth[3], Invincible[215],
+    // StaminaMax[240], Health[241], Stamina[322], IsInvincible[533],
+    // AttackMultiplier[443]
+    private let slotAttack: UInt64 = 1
+    private let slotMaxHealth: UInt64 = 3
+    private let slotInvincible: UInt64 = 215
+    private let slotStaminaMax: UInt64 = 240
+    private let slotHealth: UInt64 = 241
+    private let slotStamina: UInt64 = 322
+    private let slotIsInvincible: UInt64 = 533
+
     private let queue = DispatchQueue(label: "com.roooot.lara.cheat")
     private var timer: DispatchSourceTimer?
     private var keepAliveHeld = false
@@ -22,12 +34,12 @@ final class CheatController: ObservableObject {
     private var expectedProc: UInt64 = 0
     private var invincibleFlagOn = false
     private var invincibleOriginal: UInt8?
+    private var invincibleAttrOriginal: Float?
+    private var isInvincibleAttrOriginal: Float?
     private var unlimitedStaminaEnabled = false
     private var damage2xEnabled = false
     private var teleportEnabled = false
-    private var gCurrentHealth: Float = 0
-    private var gMaxHealth: Float = 0
-    private var gHealthDelta: Float = 0
+    private var gBaseAttack: Float = 0
 
     private let gameImageName = "MHMobile-IOS-Shipping"
 
@@ -96,9 +108,6 @@ final class CheatController: ObservableObject {
                 t.schedule(deadline: .now(), repeating: .milliseconds(150))
                 t.setEventHandler { [weak self] in
                     self?.applyActiveCheats()
-                    if self?.invincibleFlagOn == true {
-                        self?.reassertInvincible()
-                    }
                 }
                 t.resume()
                 timer = t
@@ -113,8 +122,20 @@ final class CheatController: ObservableObject {
         }
     }
 
+    private func readAttr(_ target: inout pa_target_t, _ attrSet: UInt64, _ slot: UInt64) -> Float? {
+        let (buf, rc) = modReadBulk(&target, attrSet + 0x1ed8 + slot * 4, 4)
+        guard rc == 0, buf.count >= 4 else { return nil }
+        let v = readFloatLE(buf, 0)
+        return v.isFinite ? v : nil
+    }
+
+    private func writeAttr(_ target: inout pa_target_t, _ attrSet: UInt64, _ slot: UInt64, _ value: Float) {
+        var v = value
+        _ = pr_write_buf(&target, attrSet + 0x1ed8 + slot * 4, &v, 4)
+    }
+
     private func applyActiveCheats() {
-        guard unlimitedStaminaEnabled || damage2xEnabled || invincibleFlagOn else { return }
+        guard hasActiveCheat else { return }
         guard let attached = attachGame() else { return }
         var target = attached.0
         let base = attached.1
@@ -124,48 +145,23 @@ final class CheatController: ObservableObject {
         guard attrSet != 0 else { return }
 
         if invincibleFlagOn {
-            let maxAddr = attrSet + UInt64(0x1ed8 + 2 * 4)
-            let (buf, rc) = modReadBulk(&target, maxAddr, 4)
-            if rc == 0, buf.count >= 4 {
-                var maxH = readFloatLE(buf, 0)
-                if maxH.isFinite, maxH > 0 {
-                    _ = pr_write_buf(&target, attrSet + UInt64(0x1ed8 + 1 * 4), &maxH, 4)
-                }
+            var one: UInt8 = 1
+            _ = pr_write_buf(&target, pawn + 0x260, &one, 1)
+            writeAttr(&target, attrSet, slotInvincible, 1)
+            writeAttr(&target, attrSet, slotIsInvincible, 1)
+            if let maxH = readAttr(&target, attrSet, slotMaxHealth), maxH > 0 {
+                writeAttr(&target, attrSet, slotHealth, maxH)
             }
         }
 
         if unlimitedStaminaEnabled {
-            var big: Float = 9999.0
-            _ = pr_write_buf(&target, attrSet + UInt64(0x1ed8 + 6 * 4), &big, 4)
+            writeAttr(&target, attrSet, slotStaminaMax, 9999)
+            writeAttr(&target, attrSet, slotStamina, 9999)
         }
 
-        if damage2xEnabled {
-            let hAddr = attrSet + UInt64(0x1ed8 + 1 * 4)
-            let (buf, rcB) = modReadBulk(&target, hAddr, 4)
-            if rcB == 0, buf.count >= 4 {
-                let h = readFloatLE(buf, 0)
-                if gCurrentHealth > 0 && h < gCurrentHealth {
-                    let delta = gCurrentHealth - h
-                    var newH = h - delta
-                    if newH < 0 { newH = 0 }
-                    _ = pr_write_buf(&target, hAddr, &newH, 4)
-                    gCurrentHealth = newH
-                } else {
-                    gCurrentHealth = h
-                }
-            }
+        if damage2xEnabled, gBaseAttack > 0 {
+            writeAttr(&target, attrSet, slotAttack, gBaseAttack * 2.0)
         }
-    }
-
-    private func reassertInvincible() {
-        guard invincibleFlagOn else { return }
-        guard let attached = attachGame() else { return }
-        var target = attached.0
-        let base = attached.1
-        let resolved = modResolvePawn(&target, base: base)
-        guard let pawn = resolved.pawn else { return }
-        var value: UInt8 = 1
-        _ = pr_write_buf(&target, pawn + 0x260, &value, 1)
     }
 
     private func setStatus(_ text: String) {
@@ -230,30 +226,45 @@ final class CheatController: ObservableObject {
             setStatus("Resolve Pawn gagal: \(resolved.error ?? "unknown")")
             return
         }
-        let addr = pawn + 0x260
-        var current: UInt8 = 0
-        let rcRead = pr_read_buf(&target, addr, &current, 1)
-        guard rcRead == 0 else {
-            setStatus("Baca flag gagal rc=\(rcRead)")
+        let attrSet = resolveAttrSet(&target, pawn: pawn)
+        guard attrSet != 0 else {
+            setStatus("Gagal resolve attrSet")
             return
         }
 
-        var value: UInt8 = invincibleFlagOn ? (invincibleOriginal ?? 0) : 1
-        let rcWrite = pr_write_buf(&target, addr, &value, 1)
-        var verify: UInt8 = 0
-        let rcVerify = pr_read_buf(&target, addr, &verify, 1)
-        guard rcWrite == 0, rcVerify == 0 else {
-            setStatus("Tulis flag gagal rc=\(rcWrite)/\(rcVerify)")
-            return
-        }
+        let addr = pawn + 0x260
+        var current: UInt8 = 0
+        _ = pr_read_buf(&target, addr, &current, 1)
+
         if !invincibleFlagOn {
+            invincibleAttrOriginal = readAttr(&target, attrSet, slotInvincible)
+            isInvincibleAttrOriginal = readAttr(&target, attrSet, slotIsInvincible)
+            var one: UInt8 = 1
+            _ = pr_write_buf(&target, addr, &one, 1)
+            writeAttr(&target, attrSet, slotInvincible, 1)
+            writeAttr(&target, attrSet, slotIsInvincible, 1)
+            if let maxH = readAttr(&target, attrSet, slotMaxHealth), maxH > 0 {
+                writeAttr(&target, attrSet, slotHealth, maxH)
+            }
             invincibleOriginal = current
             invincibleFlagOn = true
+            setStatus("Invincible ON\nPawn+260=1 Invincible[215]=1 IsInvincible[533]=1\nHealth=MaxHealth[3] @\(hex(attrSet))")
         } else {
+            if let o = invincibleAttrOriginal {
+                writeAttr(&target, attrSet, slotInvincible, o)
+            } else {
+                writeAttr(&target, attrSet, slotInvincible, 0)
+            }
+            if let o = isInvincibleAttrOriginal {
+                writeAttr(&target, attrSet, slotIsInvincible, o)
+            } else {
+                writeAttr(&target, attrSet, slotIsInvincible, 0)
+            }
+            var restore: UInt8 = invincibleOriginal ?? 0
+            _ = pr_write_buf(&target, addr, &restore, 1)
             invincibleFlagOn = false
+            setStatus("Invincible OFF")
         }
-        let state = invincibleFlagOn ? "ON" : "OFF"
-        setStatus("Invincible \(state)\nflag=\(verify) @\(hex(addr)) + refill Health")
     }
 
     private func toggleUnlimitedStamina() {
@@ -265,30 +276,23 @@ final class CheatController: ObservableObject {
             setStatus("Resolve Pawn gagal: \(resolved.error ?? "unknown")")
             return
         }
-
         let attrSet = resolveAttrSet(&target, pawn: pawn)
         guard attrSet != 0 else {
             setStatus("Gagal resolve attrSet")
             return
         }
 
-        let staminaOffset: UInt64 = 0x1ed8 + 6 * 4
-        let staminaAddr = attrSet + staminaOffset
-        let (staminaBuf, rcBulk) = modReadBulk(&target, staminaAddr, 4)
-        guard rcBulk == 0, staminaBuf.count >= 4 else {
-            setStatus("Gagal baca stamina rc=\(rcBulk)")
-            return
-        }
-        let currentStamina = readFloatLE(staminaBuf, 0)
+        let cur = readAttr(&target, attrSet, slotStamina) ?? -1
+        let maxV = readAttr(&target, attrSet, slotStaminaMax) ?? -1
 
         if !unlimitedStaminaEnabled {
             unlimitedStaminaEnabled = true
-            var big: Float = 9999.0
-            _ = pr_write_buf(&target, staminaAddr, &big, 4)
-            setStatus("Unlimited Stamina: ENABLED\nStamina=\(String(format: "%.2f", currentStamina)) -> 9999")
+            writeAttr(&target, attrSet, slotStaminaMax, 9999)
+            writeAttr(&target, attrSet, slotStamina, 9999)
+            setStatus("Unlimited Stamina ON\nStamina[322]=\(String(format: "%.1f", cur)) Max[240]=\(String(format: "%.1f", maxV)) -> 9999")
         } else {
             unlimitedStaminaEnabled = false
-            setStatus("Unlimited Stamina: DISABLED")
+            setStatus("Unlimited Stamina OFF")
         }
     }
 
@@ -301,40 +305,25 @@ final class CheatController: ObservableObject {
             setStatus("Resolve Pawn gagal: \(resolved.error ?? "unknown")")
             return
         }
-
         let attrSet = resolveAttrSet(&target, pawn: pawn)
         guard attrSet != 0 else {
-            setStatus("Gagal resolve attrSet za damage")
+            setStatus("Gagal resolve attrSet")
             return
         }
 
-        let healthOffset: UInt64 = 0x1ed8 + 1 * 4
-        let healthAddr = attrSet + healthOffset
-        let (healthBuf, rcHealth) = modReadBulk(&target, healthAddr, 4)
-        guard rcHealth == 0, healthBuf.count >= 4 else {
-            setStatus("Gagal baca Health za damage rc=\(rcHealth)")
-            return
-        }
-        let currentHealth = readFloatLE(healthBuf, 0)
-
-        let maxHealthOffset: UInt64 = 0x1ed8 + 2 * 4
-        let maxHealthAddr = attrSet + maxHealthOffset
-        let (maxHealthBuf, rcMaxHealth) = modReadBulk(&target, maxHealthAddr, 4)
-        guard rcMaxHealth == 0, maxHealthBuf.count >= 4 else {
-            setStatus("Gagal baca MaxHealth rc=\(rcMaxHealth)")
-            return
-        }
-        let maxHealth = readFloatLE(maxHealthBuf, 0)
+        let atk = readAttr(&target, attrSet, slotAttack) ?? 0
 
         if !damage2xEnabled {
+            gBaseAttack = atk
             damage2xEnabled = true
-            gCurrentHealth = currentHealth
-            gMaxHealth = maxHealth
-            gHealthDelta = 0
-            setStatus("Damage 2x: ENABLED\nHealth=\(String(format: "%.2f", currentHealth))/\(String(format: "%.2f", maxHealth))")
+            writeAttr(&target, attrSet, slotAttack, atk * 2.0)
+            setStatus("Damage 2x ON\nAttack[1] \(String(format: "%.2f", atk)) -> \(String(format: "%.2f", atk * 2.0))")
         } else {
+            if gBaseAttack > 0 {
+                writeAttr(&target, attrSet, slotAttack, gBaseAttack)
+            }
             damage2xEnabled = false
-            setStatus("Damage 2x: DISABLED")
+            setStatus("Damage 2x OFF\nAttack[1] kembali \(String(format: "%.2f", gBaseAttack))")
         }
     }
 
@@ -347,15 +336,14 @@ final class CheatController: ObservableObject {
             setStatus("Resolve Pawn gagal: \(resolved.error ?? "unknown")")
             return
         }
-
+        _ = pawn
         if !teleportEnabled {
             teleportEnabled = true
-            setStatus("Teleport: ENABLED\n(Offset marker belum resolve, fitur aktif)")
+            setStatus("Teleport ON\n(Offset marker belum resolve)")
         } else {
             teleportEnabled = false
-            setStatus("Teleport: DISABLED")
+            setStatus("Teleport OFF")
         }
-        _ = pawn
     }
 }
 
