@@ -745,6 +745,37 @@ struct ModMenuView: View {
                 lines.append("ptr-scan:")
                 lines.append(contentsOf: ptrLines)
             }
+            // Chase pointers (e.g. OwnedComponents arrays) to find component UObjects.
+            var chased = 0
+            func chaseArrays(_ obj: UInt64, _ label: String, _ range: Int) {
+                guard obj != 0 else { return }
+                for (addr, buf) in readChunks(obj, range) {
+                    let words = buf.count / 8
+                    for i in 0..<words {
+                        if chased >= 80 { return }
+                        let v = rd64(buf, i * 8)
+                        guard isPtr(v) else { continue }
+                        let (vt, rcV) = modRead64(&target, v)
+                        if rcV == 0, vt >= base, vt < base + size { continue }
+                        chased += 1
+                        let (cbuf, rcC) = modReadBulk(&target, v, 0x60)
+                        guard rcC == 0, cbuf.count >= 0x60 else { continue }
+                        for j in 0..<12 {
+                            let w = rd64(cbuf, j * 8)
+                            guard isPtr(w) else { continue }
+                            let (wvt, rcW) = modRead64(&target, w)
+                            guard rcW == 0, wvt >= base, wvt < base + size else { continue }
+                            let tag = "\(label)+\(hx(addr - obj))->[\(j)]"
+                            let (wd8, rcWD8) = modRead64(&target, w + 0xD8)
+                            if rcWD8 == 0 && isPtr(wd8) { addAttrCand(wd8, tag + "->d8") }
+                            if objCandidates.count < 120 { objCandidates.append((w, tag)) }
+                        }
+                    }
+                }
+            }
+            if pawn != 0 { chaseArrays(pawn, "pawn", 0x2000) }
+            chaseArrays(controller, "ctrl", 0x2000)
+            if pstate != 0 { chaseArrays(pstate, "ps", 0x1000) }
             // UObject candidates themselves may be the attribute component.
             for (v, tag) in objCandidates where attrCandidates.count < 12 {
                 addAttrCand(v, tag)
