@@ -56,6 +56,9 @@ final class CheatController: ObservableObject {
     private var lastAttrSet: UInt64 = 0
     private var lastController: UInt64 = 0
     private var lastGameInstance: UInt64 = 0
+    private var pendingPawn: UInt64 = 0
+    private var pendingAttrSet: UInt64 = 0
+    private var lastAttrScanNs: UInt64 = 0
     private var lastApplyError: String = ""
 
     private let gameImageName = "MHMobile-IOS-Shipping"
@@ -298,15 +301,32 @@ final class CheatController: ObservableObject {
         if pawn == lastPawn, lastAttrSet != 0, attrSetUsable(&target, lastAttrSet) {
             attrSet = lastAttrSet
         } else {
-            let attr = resolveAttrSetInfo(&target, pawn: pawn)
+            let now = DispatchTime.now().uptimeNanoseconds
+            let allowScan = lastAttrScanNs == 0 || now &- lastAttrScanNs >= 400_000_000
+            let attr = resolveAttrSetInfo(&target, pawn: pawn, allowScan: allowScan)
             attrSet = attr.0
             attrDetail = attr.1
         }
         guard attrSet != 0 else {
+            pendingPawn = 0
+            pendingAttrSet = 0
             logApplyErrorOnce("attrSet belum ketemu saat reapply pawn=\(hex(pawn)): \(attrDetail)")
             return
         }
         lastApplyError = ""
+
+        // Transisi loading/endhunt bisa bikin pointer pawn/attrSet baru masih
+        // setengah jadi. Tunggu 1 tick (150ms) konfirmasi pointer yang sama
+        // sebelum capture base & menulis cheat, biar tidak menulis ke objek salah.
+        if lastPawn != 0, (pawn != lastPawn || attrSet != lastAttrSet) {
+            if pendingPawn != pawn || pendingAttrSet != attrSet {
+                pendingPawn = pawn
+                pendingAttrSet = attrSet
+                return
+            }
+        }
+        pendingPawn = 0
+        pendingAttrSet = 0
 
         // Loading screen / pindah map bisa membuat pawn & attrSet baru.
         // Reacquire base value dari pawn baru sebelum menulis cheat lagi.
@@ -329,24 +349,34 @@ final class CheatController: ObservableObject {
             lastAttrSet = attrSet
         }
 
+        var writeFailed = false
         if invincibleFlagOn {
             // Flags invincible + MaxHealth/Health besar biar satu hit damage raksasa tidak langsung mati.
             var one: UInt8 = 1
-            _ = pr_write_buf(&target, pawn + 0x260, &one, 1)
-            writeAttr(&target, attrSet, slotInvincible, 1)
-            writeAttr(&target, attrSet, slotIsInvincible, 1)
-            writeAttr(&target, attrSet, slotMaxHealth, cheatMaxHealth)
-            writeAttr(&target, attrSet, slotHealth, cheatMaxHealth)
+            if pr_write_buf(&target, pawn + 0x260, &one, 1) != 0 { writeFailed = true }
+            if writeAttrRC(&target, attrSet, slotInvincible, 1) != 0 { writeFailed = true }
+            if writeAttrRC(&target, attrSet, slotIsInvincible, 1) != 0 { writeFailed = true }
+            if writeAttrRC(&target, attrSet, slotMaxHealth, cheatMaxHealth) != 0 { writeFailed = true }
+            if writeAttrRC(&target, attrSet, slotHealth, cheatMaxHealth) != 0 { writeFailed = true }
         }
 
         if unlimitedStaminaEnabled {
-            writeAttr(&target, attrSet, slotStaminaMax, 9999)
-            writeAttr(&target, attrSet, slotStamina, 9999)
+            if writeAttrRC(&target, attrSet, slotStaminaMax, 9999) != 0 { writeFailed = true }
+            if writeAttrRC(&target, attrSet, slotStamina, 9999) != 0 { writeFailed = true }
         }
 
         if damage2xEnabled, gBaseAttack > 0 {
             // Mode normal ab4b9fe: cukup attrSet Attack[1]; snapshot tidak disentuh.
-            writeAttr(&target, attrSet, slotAttack, gBaseAttack * 2.0)
+            if writeAttrRC(&target, attrSet, slotAttack, gBaseAttack * 2.0) != 0 { writeFailed = true }
+        }
+
+        if writeFailed {
+            // Pointer lama kemungkinan sudah tidak valid (loading/endhunt).
+            // Paksa resolve ulang pawn/attrSet di tick berikutnya.
+            lastAttrSet = 0
+            pendingPawn = 0
+            pendingAttrSet = 0
+            logApplyErrorOnce("write cheat gagal saat transisi; tunggu reacquire pawn/attrSet")
         }
     }
 
@@ -378,17 +408,21 @@ final class CheatController: ObservableObject {
 
     // Attribute set on device log: pawn+0xFA0 -> component -> +0xD8 = attrSet,
     // slots at attrSet + 0x1ED8 + slot*4. Fallback to pawn+0xD8.
+    // Validasi ketat: pointer attrSet yang setengah jadi setelah loading bisa
+    // menunjuk objek lain yang kebetulan punya 1 float kecil > 0. Wajib punya
+    // MaxHealth, Attack, dan StaminaMax yang masuk akal sekaligus.
     private func attrSetUsable(_ target: inout pa_target_t, _ attrSet: UInt64) -> Bool {
-        guard attrSet != 0 else { return false }
-        // Kalau pointer salah/lazy, read bisa balik 0 semua. Cek slot yang normalnya > 0.
-        let probes = [slotMaxHealth, slotAttack, slotStaminaMax, slotHealth]
-        for slot in probes {
-            if let v = readAttr(&target, attrSet, slot), v.isFinite, v > 0 { return true }
-        }
-        return false
+        guard isPtr(attrSet) else { return false }
+        guard let maxH = readAttr(&target, attrSet, slotMaxHealth),
+              maxH.isFinite, maxH >= 1, maxH <= 100_000_000 else { return false }
+        guard let atk = readAttr(&target, attrSet, slotAttack),
+              atk.isFinite, atk >= 1, atk <= 100_000_000 else { return false }
+        guard let sta = readAttr(&target, attrSet, slotStaminaMax),
+              sta.isFinite, sta >= 1, sta <= 10_000_000 else { return false }
+        return true
     }
 
-    private func resolveAttrSetInfo(_ target: inout pa_target_t, pawn: UInt64) -> (UInt64, String) {
+    private func resolveAttrSetInfo(_ target: inout pa_target_t, pawn: UInt64, allowScan: Bool = true) -> (UInt64, String) {
         var candidates: [(UInt64, String)] = []
         let (comp, rc1) = modRead64(&target, pawn + 0xFA0)
         var detail = "pawn+0xFA0=\(hex(comp)) rc=\(rc1)"
@@ -409,14 +443,21 @@ final class CheatController: ObservableObject {
             }
         }
         // Fallback setelah loading: scan pointer fields di pawn buat cari
-        // attrSet baru (langsung atau lewat komponen +0xD8).
-        let scanned = scanPawnForAttrSet(&target, pawn: pawn)
-        if scanned.0 != 0 {
-            detail += " | PILIH \(scanned.1)"
-            return (scanned.0, detail)
+        // attrSet baru (langsung atau lewat komponen +0xD8). Throttle 400ms
+        // supaya timer 150ms tidak scan terus saat game transisi.
+        if allowScan {
+            lastAttrScanNs = DispatchTime.now().uptimeNanoseconds
+            let scanned = scanPawnForAttrSet(&target, pawn: pawn)
+            if scanned.0 != 0 {
+                detail += " | PILIH \(scanned.1)"
+                return (scanned.0, detail)
+            }
+            detail += " | \(scanned.1)"
+        } else {
+            detail += " | scan throttle"
         }
         if let first = candidates.first {
-            detail += " | kandidat \(first.1)=\(hex(first.0)) belum punya nilai > 0 (tunggu retry)"
+            detail += " | kandidat \(first.1)=\(hex(first.0)) belum lolos validasi (tunggu retry)"
         } else {
             detail += " | tidak ada kandidat attrSet"
         }
@@ -424,13 +465,7 @@ final class CheatController: ObservableObject {
     }
 
     private func attrSetLooksReal(_ target: inout pa_target_t, _ attrSet: UInt64) -> Bool {
-        guard isPtr(attrSet) else { return false }
-        let probes = [slotMaxHealth, slotAttack, slotStaminaMax, slotHealth]
-        var good = 0
-        for slot in probes {
-            if let v = readAttr(&target, attrSet, slot), v.isFinite, v > 0, v < 1.0e9 { good += 1 }
-        }
-        return good >= 3
+        attrSetUsable(&target, attrSet)
     }
 
     private func scanPawnForAttrSet(_ target: inout pa_target_t, pawn: UInt64) -> (UInt64, String) {
@@ -522,6 +557,39 @@ final class CheatController: ObservableObject {
         return (target, base, size, step, nil)
     }
 
+    // Resolve pawn buat toggle manual: utamakan cached GameInstance (tahan
+    // loading map), lalu GWorld, lalu controller terakhir kalau transisi.
+    private func resolvePawnForToggle(_ target: inout pa_target_t, base: UInt64)
+        -> (controller: UInt64, gameInstance: UInt64, pawn: UInt64?, error: String?) {
+        var err = ""
+        if lastGameInstance != 0 {
+            let viaGI = modResolvePawnFromGI(&target, base: base, gi: lastGameInstance)
+            if let p = viaGI.pawn {
+                return (viaGI.controller, lastGameInstance, p, nil)
+            }
+            err = "viaGI: \(viaGI.error ?? "unknown")"
+        }
+        let resolved = modResolvePawn(&target, base: base)
+        if let p = resolved.pawn {
+            return (resolved.controller, resolved.gameInstance, p, nil)
+        }
+        let gErr = resolved.error ?? "unknown"
+        err = err.isEmpty ? "GWorld: \(gErr)" : "\(err) | GWorld: \(gErr)"
+        if lastController != 0 {
+            for off: UInt64 in [0x3E8, 0x3F0] {
+                let (cand, rc) = modRead64(&target, lastController + off)
+                if rc == 0, isPtr(cand) {
+                    let (back, rcBack) = modRead64(&target, cand + 0x3D8)
+                    let (vt, rcVt) = modRead64(&target, cand)
+                    if (rcBack == 0 && back == lastController) || (rcVt == 0 && vt == base + 0xC596130) {
+                        return (lastController, lastGameInstance, cand, nil)
+                    }
+                }
+            }
+        }
+        return (0, lastGameInstance, nil, err)
+    }
+
     // MARK: - Toggles
 
     private func toggleInvincible() {
@@ -539,7 +607,7 @@ final class CheatController: ObservableObject {
         var target = attached.target
         let base = attached.base
 
-        let resolved = modResolvePawn(&target, base: base)
+        let resolved = resolvePawnForToggle(&target, base: base)
         guard let pawn = resolved.pawn else {
             lines.append("step2 resolve pawn GAGAL: \(resolved.error ?? "unknown")")
             lines.append("RESULT: GAGAL - pawn tidak ketemu")
@@ -645,7 +713,7 @@ final class CheatController: ObservableObject {
         var target = attached.target
         let base = attached.base
 
-        let resolved = modResolvePawn(&target, base: base)
+        let resolved = resolvePawnForToggle(&target, base: base)
         guard let pawn = resolved.pawn else {
             lines.append("step2 resolve pawn GAGAL: \(resolved.error ?? "unknown")")
             lines.append("RESULT: GAGAL - pawn tidak ketemu")
@@ -704,7 +772,7 @@ final class CheatController: ObservableObject {
         var target = attached.target
         let base = attached.base
 
-        let resolved = modResolvePawn(&target, base: base)
+        let resolved = resolvePawnForToggle(&target, base: base)
         guard let pawn = resolved.pawn else {
             lines.append("step2 resolve pawn GAGAL: \(resolved.error ?? "unknown")")
             lines.append("RESULT: GAGAL - pawn tidak ketemu")
@@ -791,7 +859,7 @@ final class CheatController: ObservableObject {
         var target = attached.target
         let base = attached.base
 
-        let resolved = modResolvePawn(&target, base: base)
+        let resolved = resolvePawnForToggle(&target, base: base)
         guard let pawn = resolved.pawn else {
             lines.append("step2 resolve pawn GAGAL: \(resolved.error ?? "unknown")")
             lines.append("RESULT: GAGAL - pawn tidak ketemu")
