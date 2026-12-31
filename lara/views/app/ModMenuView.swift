@@ -600,7 +600,7 @@ struct ModMenuView: View {
 
             func hx(_ v: UInt64) -> String { "0x" + String(v, radix: 16) }
             var lines: [String] = []
-            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=55")
+            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=58")
 
             let gworldAddr = base + 0xCE4F450
             let (gworld, rcGW) = modRead64(&target, gworldAddr)
@@ -703,16 +703,49 @@ struct ModMenuView: View {
                 let attrKeywords = [
                     "damage", "attack", "crit", "weapon", "skill", "element", "power",
                     "multiplier", "speed", "move", "penetrat", "break", "stun", "defense",
-                    "defence", "reduc", "bonus", "add", "rate", "cost", "energy", "renki"
+                    "defence", "reduc", "bonus", "add", "rate", "cost", "energy", "renki",
+                    "hp", "health", "stamina"
                 ]
                 func isInterestingAttr(_ s: String) -> Bool {
                     if wanted.contains(s) { return true }
                     let low = s.lowercased()
                     return attrKeywords.contains { low.contains($0) }
                 }
+                func decodeWide(_ buf: [UInt8], _ off: Int, _ len: Int) -> String? {
+                    guard len > 0, buf.count >= off + len * 2 else { return nil }
+                    var bytes: [UInt8] = []
+                    bytes.reserveCapacity(len)
+                    for j in 0..<len {
+                        let u = UInt16(buf[off + j * 2]) | (UInt16(buf[off + j * 2 + 1]) << 8)
+                        if u < 32 || u > 126 { return nil }
+                        bytes.append(UInt8(u))
+                    }
+                    return String(bytes: bytes, encoding: .utf8)
+                }
+                func decodeAnsi(_ buf: [UInt8], _ off: Int, _ len: Int) -> String? {
+                    guard len > 0, buf.count >= off + len else { return nil }
+                    var bytes: [UInt8] = []
+                    bytes.reserveCapacity(len)
+                    for j in 0..<len {
+                        let u = buf[off + j]
+                        if u < 32 || u > 126 { return nil }
+                        bytes.append(u)
+                    }
+                    return String(bytes: bytes, encoding: .utf8)
+                }
+                func decodeName(_ buf: [UInt8], _ len: Int) -> String? {
+                    for off in [0, 2, 4, 6, 8] {
+                        if let s = decodeWide(buf, off, len) { return s }
+                    }
+                    for off in [0, 2, 4, 6, 8] {
+                        if let s = decodeAnsi(buf, off, len) { return s }
+                    }
+                    return nil
+                }
                 var foundNames: [String] = []
                 var seenNames = Set<String>()
                 var scannedEntries = 0
+                var rawDumped = 0
                 let entryChunks = readChunks(entriesPtr, entryCount * 0x20, 0x800)
                 lines.append("attrChunks=\(entryChunks.count) bytes=\(entryChunks.reduce(0) { $0 + $1.1.count })")
                 if let (_, b0) = entryChunks.first, b0.count >= 0x80 {
@@ -727,37 +760,35 @@ struct ModMenuView: View {
                         lines.append("attrEntry1: \(w3) | \(w4) | \(w5)")
                     }
                 }
-                for (chunkAddr, buf) in entryChunks {
+                for (_, buf) in entryChunks {
                     let words = buf.count / 0x20
                     for i in 0..<words {
                         let eoff = i * 0x20
                         let namePtr = rd64(buf, eoff)
                         let nameLen = Int(rd32(buf, eoff + 8))
                         let idx = rd32(buf, eoff + 0x10)
-                        // Wide FName strings only need 2-byte alignment, not 8.
                         let namePtrOk = namePtr >= 0x100000000 && namePtr < 0x0000800000000000 && (namePtr & 1) == 0
-                        if scannedEntries < 3 {
+                        if i < 3 {
                             lines.append("attrE[\(i)] namePtr=\(hx(namePtr)) len=\(nameLen) idx=\(idx) ok=\(namePtrOk ? 1 : 0)")
                         }
-                        if !namePtrOk || nameLen < 3 || nameLen > 40 || idx >= 0x2C8 { continue }
-                        let (nbuf, nr) = modReadBulk(&target, namePtr, nameLen * 2 + 2)
-                        if nr != 0 || nbuf.count < nameLen * 2 { continue }
-                        var ascii: [UInt8] = []
-                        var ok = true
-                        for j in 0..<nameLen {
-                            let u = UInt16(nbuf[j * 2]) | (UInt16(nbuf[j * 2 + 1]) << 8)
-                            // FName UE: accept printable ASCII 33-126 + underscore(95). 
-                            // UE FName biasanya huruf/angka/_ , skip char kontrol (<33) kecuali blank(32).
-                            if u < 33 || u > 126 { ok = false; break }
-                            ascii.append(UInt8(u))
+                        if !namePtrOk || nameLen < 2 || nameLen > 64 || idx >= 0x2C8 { continue }
+                        let readLen = min(192, max(48, nameLen * 2 + 16))
+                        let (nbuf, nr) = modReadBulk(&target, namePtr, readLen)
+                        if nr != 0 || nbuf.count < readLen { continue }
+                        if rawDumped < 3 {
+                            rawDumped += 1
+                            let hxBytes = nbuf.prefix(24).map { String(format: "%02x", $0) }.joined()
+                            lines.append("attrRaw[\(rawDumped - 1)] len=\(nameLen) bytes=\(hxBytes)")
                         }
-                        if !ok { continue }
-                        let s = String(bytes: ascii, encoding: .utf8) ?? ""
+                        guard let s = decodeName(nbuf, nameLen) else { continue }
                         scannedEntries += 1
                         if isInterestingAttr(s) && !seenNames.contains(s) {
                             seenNames.insert(s)
                             attrIndices[s] = idx
-                            foundNames.append("\(s)=idx\(idx)@\(hx(chunkAddr + UInt64(eoff)))")
+                            foundNames.append("\(s)=idx\(idx)")
+                        }
+                        if scannedEntries <= 6 {
+                            lines.append("attrNameSample[\(scannedEntries - 1)] idx=\(idx) name=\(s)")
                         }
                     }
                 }

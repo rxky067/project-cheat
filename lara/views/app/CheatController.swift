@@ -119,16 +119,12 @@ final class CheatController: ObservableObject {
         let base = attached.1
         let resolved = modResolvePawn(&target, base: base)
         guard let pawn = resolved.pawn else { return }
-        let (attrSet, rc) = modRead64(&target, pawn + 0xD8)
-        guard rc == 0, attrSet != 0 else { return }
+        let attrSet = resolveAttrSet(&target, pawn: pawn)
+        guard attrSet != 0 else { return }
 
         if unlimitedStaminaEnabled {
-            let maxAddr = attrSet + UInt64(0x1ed8 + 7 * 4)
-            let (buf, rcB) = modReadBulk(&target, maxAddr, 4)
-            if rcB == 0, buf.count >= 4 {
-                var maxV = readFloatLE(buf, 0)
-                _ = pr_write_buf(&target, attrSet + UInt64(0x1ed8 + 6 * 4), &maxV, 4)
-            }
+            var big: Float = 9999.0
+            _ = pr_write_buf(&target, attrSet + UInt64(0x1ed8 + 6 * 4), &big, 4)
         }
 
         if damage2xEnabled {
@@ -170,6 +166,23 @@ final class CheatController: ObservableObject {
 
     private func hex(_ value: UInt64) -> String {
         "0x" + String(value, radix: 16)
+    }
+
+    private func isPtr(_ v: UInt64) -> Bool {
+        v >= 0x100000000 && v < 0x0000800000000000 && (v & 7) == 0
+    }
+
+    // Attribute set on device log: pawn+0xFA0 -> component -> +0xD8 = attrSet,
+    // slots at attrSet + 0x1ED8 + slot*4. Fallback to pawn+0xD8.
+    private func resolveAttrSet(_ target: inout pa_target_t, pawn: UInt64) -> UInt64 {
+        let (comp, rc1) = modRead64(&target, pawn + 0xFA0)
+        if rc1 == 0, isPtr(comp) {
+            let (a, rc2) = modRead64(&target, comp + 0xD8)
+            if rc2 == 0, isPtr(a) { return a }
+        }
+        let (a, rc3) = modRead64(&target, pawn + 0xD8)
+        if rc3 == 0, isPtr(a) { return a }
+        return 0
     }
 
     private func attachGame() -> (pa_target_t, UInt64)? {
@@ -240,9 +253,9 @@ final class CheatController: ObservableObject {
             return
         }
 
-        let (attrSet, rc) = modRead64(&target, pawn + 0xD8)
-        guard rc == 0, attrSet != 0 else {
-            setStatus("Gagal baca attrSet rc=\(rc)")
+        let attrSet = resolveAttrSet(&target, pawn: pawn)
+        guard attrSet != 0 else {
+            setStatus("Gagal resolve attrSet")
             return
         }
 
@@ -255,18 +268,11 @@ final class CheatController: ObservableObject {
         }
         let currentStamina = readFloatLE(staminaBuf, 0)
 
-        let maxStaminaOffset: UInt64 = 0x1ed8 + 7 * 4
-        let maxStaminaAddr = attrSet + maxStaminaOffset
-        let (maxStaminaBuf, rcMaxBulk) = modReadBulk(&target, maxStaminaAddr, 4)
-        guard rcMaxBulk == 0, maxStaminaBuf.count >= 4 else {
-            setStatus("Gagal baca MaxStamina rc=\(rcMaxBulk)")
-            return
-        }
-        let maxStamina = readFloatLE(maxStaminaBuf, 0)
-
         if !unlimitedStaminaEnabled {
             unlimitedStaminaEnabled = true
-            setStatus("Unlimited Stamina: ENABLED\nStamina=\(String(format: "%.2f", currentStamina))\nMaxStamina=\(String(format: "%.2f", maxStamina))")
+            var big: Float = 9999.0
+            _ = pr_write_buf(&target, staminaAddr, &big, 4)
+            setStatus("Unlimited Stamina: ENABLED\nStamina=\(String(format: "%.2f", currentStamina)) -> 9999")
         } else {
             unlimitedStaminaEnabled = false
             setStatus("Unlimited Stamina: DISABLED")
@@ -283,9 +289,9 @@ final class CheatController: ObservableObject {
             return
         }
 
-        let (attrSet, rc) = modRead64(&target, pawn + 0xD8)
-        guard rc == 0, attrSet != 0 else {
-            setStatus("Gagal baca attrSet za damage rc=\(rc)")
+        let attrSet = resolveAttrSet(&target, pawn: pawn)
+        guard attrSet != 0 else {
+            setStatus("Gagal resolve attrSet za damage")
             return
         }
 
