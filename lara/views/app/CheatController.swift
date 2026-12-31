@@ -33,6 +33,8 @@ final class CheatController: ObservableObject {
     private let cheatMaxHealth: Float = 9_999_999
 
     private let queue = DispatchQueue(label: "com.roooot.lara.cheat")
+    private let pauseLock = NSLock()
+    private var pausedForBackground = false
     private var timer: DispatchSourceTimer?
     private var keepAliveHeld = false
     private var sessionKeepAlive = false
@@ -66,10 +68,20 @@ final class CheatController: ObservableObject {
     }
 
     // Checked by laramgr.suspendForBackground on the main thread.
-    // Sekali sesi cheat dipakai, tetap pegang carrier + RemoteCall sampai app ditutup.
-    // Tujuannya biar toggle OFF tidak memicu teardown carrier yang bikin iPhone restart.
+    // Sekali sesi cheat dipakai, tetap pegang RemoteCall selama foreground;
+    // saat background carrier tetap di-suspend biar app-switcher kill aman.
     var keepRemoteAliveForCheats: Bool {
         sessionKeepAlive || hasActiveCheat
+    }
+
+    // Pause timer cheat selama app background / carrier sedang di-suspend.
+    // Saat pause, tunggu callback timer yang sedang jalan selesai dulu supaya
+    // carrier tidak ditutup di tengah read/write.
+    func setBackgroundPaused(_ paused: Bool) {
+        pauseLock.lock()
+        pausedForBackground = paused
+        pauseLock.unlock()
+        if paused { queue.sync {} }
     }
 
     private func readFloatLE(_ buf: [UInt8], _ off: Int) -> Float {
@@ -223,6 +235,10 @@ final class CheatController: ObservableObject {
 
     private func applyActiveCheats() {
         guard hasActiveCheat else { return }
+        pauseLock.lock()
+        let paused = pausedForBackground
+        pauseLock.unlock()
+        if paused { return }
         guard let attached = attachGame() else { return }
         var target = attached.0
         let base = attached.1

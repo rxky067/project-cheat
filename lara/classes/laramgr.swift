@@ -412,6 +412,7 @@ final class laramgr: ObservableObject {
 
     func terminateForLifecycle() {
         lifecycleGeneration &+= 1
+        CheatController.shared.setBackgroundPaused(true)
         ds_request_cancel()
         let proc = sbProc
         let yt = ytProc
@@ -445,17 +446,13 @@ final class laramgr: ObservableObject {
             completion()
             return
         }
+        // Cheats tetap butuh exploit context, tapi socket carrier HARUS tetap
+        // di-suspend sebelum app di-SIGKILL dari app switcher. Kalau carrier
+        // dibiarkan aktif, kernel socket queue nunjuk ke fake mbuf user-page
+        // dan iPhone panic sbflush (#94).
+        CheatController.shared.setBackgroundPaused(true)
         if CheatController.shared.keepRemoteAliveForCheats {
-            // Direct cheats need the exploit/carrier alive while the game is
-            // in the foreground. Keep RemoteCall + carrier alive until all
-            // cheats are turned off.
-            sceneIsActive = false
-            appInBackground = true
-            print("[lifecycle] suspendForBackground skipped: cheat active")
-            fflush(stdout)
-            logmsg("lifecycle background: cheat active; keeping RemoteCall + carrier alive")
-            completion()
-            return
+            logmsg("lifecycle background: cheat active; suspending RemoteCall + carrier safely")
         }
         backgroundSuspendInFlight = true
         sceneIsActive = false
@@ -503,6 +500,7 @@ final class laramgr: ObservableObject {
         }
         wasDsReadyBeforeLifecycle = false
         let carrierRc = ds_resume_carrier()
+        CheatController.shared.setBackgroundPaused(false)
         print("[lifecycle] resumeAfterBackground carrier=\(carrierRc) hadRc=\(wasRcReadyBeforeLifecycle)")
         fflush(stdout)
         if wasRcReadyBeforeLifecycle {
@@ -546,6 +544,7 @@ final class laramgr: ObservableObject {
                         }
                     }
                 } else {
+                    CheatController.shared.setBackgroundPaused(false)
                     logmsg("lifecycle foreground: preserving exploit and RemoteCall")
                 }
             } else {
@@ -572,6 +571,9 @@ final class laramgr: ObservableObject {
         logmsg("lifecycle foreground reinit (rc=\(reinitRc))")
         run { [weak self] success in
             guard let self else { return }
+            if success {
+                CheatController.shared.setBackgroundPaused(false)
+            }
             if success && reinitRc {
                 self.rcinit(process: "SpringBoard", migbypass: false)
             }
