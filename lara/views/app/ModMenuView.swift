@@ -689,7 +689,9 @@ struct ModMenuView: View {
                         var ok = true
                         for j in 0..<nameLen {
                             let u = UInt16(nbuf[j * 2]) | (UInt16(nbuf[j * 2 + 1]) << 8)
-                            if u < 32 || u > 126 { ok = false; break }
+                            // FName UE: accept printable ASCII 33-126 + underscore(95). 
+                            // UE FName biasanya huruf/angka/_ , skip char kontrol (<33) kecuali blank(32).
+                            if u < 33 || u > 126 { ok = false; break }
                             ascii.append(UInt8(u))
                         }
                         if !ok { continue }
