@@ -16,7 +16,7 @@ final class CheatController: ObservableObject {
     @Published var damageMultiplier = 2
     @Published var teleportOn = false
 
-    static let damageMultiplierOptions = [2, 4, 6, 8, 10]
+    static let damageMultiplierOptions = [2, 4, 6, 8, 10, 100]
 
     // Attribute slot indices from runtime FName table (codever=59 log):
     // Attack[1], Defence[2], MaxHealth[3], AffinityRate[6],
