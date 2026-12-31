@@ -10,6 +10,7 @@ struct RuntimePatcherView: View {
     @State private var anogsMode: Int = 0
     @State private var log: String = ""
     @State private var isBusy: Bool = false
+    @ObservedObject private var cheat = CheatPanelController.shared
 
     var body: some View {
         ScrollView {
@@ -107,6 +108,50 @@ struct RuntimePatcherView: View {
                         }
                         .buttonStyle(.bordered)
                         .disabled(!attached || isBusy)
+                    }
+                }
+
+                GroupBox(label: Label("Cheat", systemImage: "bolt.fill")) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Aktif langsung tanpa panel overlay. Butuh Attach Game dulu.")
+                            .font(.caption).foregroundColor(.secondary)
+                        HStack(spacing: 8) {
+                            Button {
+                                cheat.directToggle(1, pid: targetPid, expectedProc: attachedProc)
+                            } label: {
+                                Label(cheat.directInvincibleOn ? "Invincible: ON" : "Invincible: OFF", systemImage: "shield")
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(!attached || isBusy)
+
+                            Button {
+                                cheat.directToggle(4, pid: targetPid, expectedProc: attachedProc)
+                            } label: {
+                                Label(cheat.directStaminaOn ? "Stamina: ON" : "Stamina: MAX", systemImage: "figure.run")
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(!attached || isBusy)
+                        }
+                        HStack(spacing: 8) {
+                            Button {
+                                cheat.directToggle(5, pid: targetPid, expectedProc: attachedProc)
+                            } label: {
+                                Label(cheat.directDamage2xOn ? "Damage: 2x" : "Damage: 1x", systemImage: "bolt")
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(!attached || isBusy)
+
+                            Button {
+                                cheat.directToggle(6, pid: targetPid, expectedProc: attachedProc)
+                            } label: {
+                                Label(cheat.directTeleportOn ? "Teleport: ON" : "Teleport: OFF", systemImage: "location")
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(!attached || isBusy)
+                        }
+                        Text(cheat.status)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     }
                 }
 

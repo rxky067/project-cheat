@@ -12,8 +12,15 @@ final class CheatPanelController: ObservableObject {
     @Published var panelActive = false
     @Published var busy = false
     @Published var status = "Panel belum aktif."
+    @Published var directInvincibleOn = false
+    @Published var directStaminaOn = false
+    @Published var directDamage2xOn = false
+    @Published var directTeleportOn = false
 
     private let loopQueue = DispatchQueue(label: "com.roooot.lara.cheatpanel")
+    private let directQueue = DispatchQueue(label: "com.roooot.lara.cheatdirect")
+    private var directTimer: DispatchSourceTimer?
+    private var directKeepAliveHeld = false
     private let lock = NSLock()
     private var stopRequested = false
     private var targetPid: Int32 = 0
@@ -43,6 +50,89 @@ final class CheatPanelController: ObservableObject {
     // Checked by laramgr.suspendForBackground on the main thread.
     var keepRemoteAliveForOverlay: Bool {
         panelActive || pendingForegroundCleanup
+            || directInvincibleOn || directStaminaOn
+            || directDamage2xOn || directTeleportOn
+    }
+
+    var hasDirectCheatActive: Bool {
+        directInvincibleOn || directStaminaOn || directDamage2xOn || directTeleportOn
+    }
+
+    func directToggle(_ command: Int, pid: Int32, expectedProc: UInt64) {
+        guard pid > 0, expectedProc != 0 else {
+            status = "Attach game dulu."
+            return
+        }
+        self.targetPid = pid
+        self.expectedProc = expectedProc
+        ensureDirectKeepAlive()
+        directQueue.async { [weak self] in
+            guard let self else { return }
+            switch command {
+            case 1: self.toggleInvincible(nil)
+            case 2: self.probePlayer(nil)
+            case 4: self.toggleUnlimitedStamina(nil)
+            case 5: self.toggleDamage2x(nil)
+            case 6: self.teleportToMarker(nil)
+            default: break
+            }
+            DispatchQueue.main.async {
+                self.directInvincibleOn = self.invincibleOn
+                self.directStaminaOn = self.unlimitedStaminaEnabled
+                self.directDamage2xOn = self.damage2xEnabled
+                self.directTeleportOn = self.teleportEnabled
+                self.syncDirectRuntime()
+            }
+        }
+    }
+
+    private func ensureDirectKeepAlive() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if !kaenabled {
+                toggleka()
+                if kaenabled { self.directKeepAliveHeld = true }
+            }
+        }
+    }
+
+    // Called on main after direct state changes.
+    private func syncDirectRuntime() {
+        if hasDirectCheatActive {
+            if directTimer == nil {
+                let t = DispatchSource.makeTimerSource(queue: directQueue)
+                t.schedule(deadline: .now(), repeating: .milliseconds(150))
+                t.setEventHandler { [weak self] in
+                    self?.applyActiveCheats()
+                    // Invincible flag can be re-asserted cheaply in direct mode.
+                    if self?.invincibleOn == true {
+                        self?.reassertInvincible()
+                    }
+                }
+                t.resume()
+                directTimer = t
+            }
+        } else {
+            directTimer?.cancel()
+            directTimer = nil
+            if directKeepAliveHeld {
+                directKeepAliveHeld = false
+                if !panelActive && !autoKeepAlive && kaenabled {
+                    toggleka()
+                }
+            }
+        }
+    }
+
+    private func reassertInvincible() {
+        guard invincibleOn else { return }
+        guard let attached = attachGame() else { return }
+        var target = attached.0
+        let base = attached.1
+        let resolved = modResolvePawn(&target, base: base)
+        guard let pawn = resolved.pawn else { return }
+        var value: UInt8 = 1
+        _ = pr_write_buf(&target, pawn + 0x260, &value, 1)
     }
 
     private var shouldStopLoop: Bool {
@@ -258,7 +348,7 @@ final class CheatPanelController: ObservableObject {
         return (target, base)
     }
 
-    private func toggleInvincible(_ rawProc: UnsafeMutableRawPointer) {
+    private func toggleInvincible(_ rawProc: UnsafeMutableRawPointer?) {
         guard let attached = attachGame() else { return }
         var target = attached.0
         let base = attached.1
@@ -290,12 +380,12 @@ final class CheatPanelController: ObservableObject {
             invincibleOn = false
         }
         let title = invincibleOn ? "Invincible: ON" : "Invincible: OFF"
-        title.withCString { _ = cy_cheatpanel_set_button_title(rawProc, 1, $0) }
+        if let rawProc { title.withCString { _ = cy_cheatpanel_set_button_title(rawProc, 1, $0) } }
         let state = invincibleOn ? "ON" : "OFF"
         setStatus("Invincible \(state)\nflag=\(verify) @\(hex(addr))")
     }
 
-    private func probePlayer(_ rawProc: UnsafeMutableRawPointer) {
+    private func probePlayer(_ rawProc: UnsafeMutableRawPointer?) {
         guard let attached = attachGame() else { return }
         var target = attached.0
         let base = attached.1
@@ -313,7 +403,7 @@ final class CheatPanelController: ObservableObject {
         _ = rawProc
     }
 
-    private func toggleUnlimitedStamina(_ rawProc: UnsafeMutableRawPointer) {
+    private func toggleUnlimitedStamina(_ rawProc: UnsafeMutableRawPointer?) {
         guard let attached = attachGame() else { return }
         var target = attached.0
         let base = attached.1
@@ -356,15 +446,15 @@ final class CheatPanelController: ObservableObject {
             unlimitedStaminaEnabled = true
             // Write Stamina = MaxStamina every poll cycle will be handled in the loop
             setStatus("Unlimited Stamina: ENABLED\nStamina=\(String(format: "%.2f", currentStamina))\nMaxStamina=\(String(format: "%.2f", maxStamina))")
-            "Stamina: ON".withCString { _ = cy_cheatpanel_set_button_title(rawProc, 4, $0) }
+            if let rawProc { "Stamina: ON".withCString { _ = cy_cheatpanel_set_button_title(rawProc, 4, $0) } }
         } else {
             unlimitedStaminaEnabled = false
             setStatus("Unlimited Stamina: DISABLED")
-            "Stamina: MAX".withCString { _ = cy_cheatpanel_set_button_title(rawProc, 4, $0) }
+            if let rawProc { "Stamina: MAX".withCString { _ = cy_cheatpanel_set_button_title(rawProc, 4, $0) } }
         }
     }
 
-    private func toggleDamage2x(_ rawProc: UnsafeMutableRawPointer) {
+    private func toggleDamage2x(_ rawProc: UnsafeMutableRawPointer?) {
         guard let attached = attachGame() else { return }
         var target = attached.0
         let base = attached.1
@@ -408,15 +498,15 @@ final class CheatPanelController: ObservableObject {
             gMaxHealth = maxHealth
             gHealthDelta = 0
             setStatus("Damage 2x: ENABLED\nHealth=\(String(format: "%.2f", currentHealth))/\(String(format: "%.2f", maxHealth))")
-            "Damage: 2x".withCString { _ = cy_cheatpanel_set_button_title(rawProc, 5, $0) }
+            if let rawProc { "Damage: 2x".withCString { _ = cy_cheatpanel_set_button_title(rawProc, 5, $0) } }
         } else {
             damage2xEnabled = false
             setStatus("Damage 2x: DISABLED")
-            "Damage: 1x".withCString { _ = cy_cheatpanel_set_button_title(rawProc, 5, $0) }
+            if let rawProc { "Damage: 1x".withCString { _ = cy_cheatpanel_set_button_title(rawProc, 5, $0) } }
         }
     }
 
-    private func teleportToMarker(_ rawProc: UnsafeMutableRawPointer) {
+    private func teleportToMarker(_ rawProc: UnsafeMutableRawPointer?) {
         guard let attached = attachGame() else { return }
         var target = attached.0
         let base = attached.1
@@ -431,11 +521,11 @@ final class CheatPanelController: ObservableObject {
         if !teleportEnabled {
             teleportEnabled = true
             setStatus("Teleport: ENABLED\n(Offset marker belumresolve, but fitur aktif)")
-            "Teleport: ON".withCString { _ = cy_cheatpanel_set_button_title(rawProc, 6, $0) }
+            if let rawProc { "Teleport: ON".withCString { _ = cy_cheatpanel_set_button_title(rawProc, 6, $0) } }
         } else {
             teleportEnabled = false
             setStatus("Teleport: DISABLED")
-            "Teleport: OFF".withCString { _ = cy_cheatpanel_set_button_title(rawProc, 6, $0) }
+            if let rawProc { "Teleport: OFF".withCString { _ = cy_cheatpanel_set_button_title(rawProc, 6, $0) } }
         }
     }
 }
