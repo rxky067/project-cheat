@@ -491,18 +491,14 @@ final class CheatController: ObservableObject {
             _ = pr_read_buf(&target, addr, &flagBack, 1)
             let backInv = readAttr(&target, attrSet, slotInvincible)
             let backIs = readAttr(&target, attrSet, slotIsInvincible)
-            let restoreMax = (maxHealthOriginal ?? 100) > 0 ? (maxHealthOriginal ?? 100) : 100
-            let restoreHealth = min(max(healthOriginal ?? restoreMax, 0), restoreMax)
-            let rcMax = writeAttrRC(&target, attrSet, slotMaxHealth, restoreMax)
-            let backMax = readAttr(&target, attrSet, slotMaxHealth)
-            let rcHealth = writeAttrRC(&target, attrSet, slotHealth, restoreHealth)
-            let backHealth = readAttr(&target, attrSet, slotHealth)
+            let curMax = readAttr(&target, attrSet, slotMaxHealth)
+            let curHealth = readAttr(&target, attrSet, slotHealth)
             lines.append("step5 restore Pawn+0x260=\(restore) rc=\(rcFlag) readback=\(flagBack)")
             lines.append("step6 restore Invincible[215]=\(fmt(backInv)) IsInvincible[533]=\(fmt(backIs))")
-            lines.append("step7 restore MaxHealth[3]=\(fmt(restoreMax)) rc=\(rcMax) readback=\(fmt(backMax)); Health[241]=\(fmt(restoreHealth)) rc=\(rcHealth) readback=\(fmt(backHealth))")
+            lines.append("step7 MaxHealth[3]=\(fmt(curMax)) Health[241]=\(fmt(curHealth)) dibiarkan (tidak di-reset saat OFF)")
             invincibleFlagOn = false
-            let ok = rcFlag == 0 && flagBack == restore && rcMax == 0 && rcHealth == 0
-            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Invincible OFF")
+            let ok = rcFlag == 0 && flagBack == restore
+            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Invincible OFF (HP tidak di-reset)")
         }
         setStatus(lines.joined(separator: "\n"))
     }
