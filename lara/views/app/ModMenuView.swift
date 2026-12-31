@@ -629,6 +629,51 @@ struct ModMenuView: View {
                 return out
             }
 
+            // ---- resolve gameplay attribute indices from runtime FName table ----
+            // Global at base+0xD14B000+0xAA8 -> entries[stride 0x20]:
+            //   +0 name TCHAR*, +8 len, +0x10 attribute slot index (<0x2c8).
+            let attrTableGlobal = base + 0xD14B000
+            let (entriesPtr, rcEntries) = modRead64(&target, attrTableGlobal + 0xAA8)
+            let (entryCount32, rcCount) = modRead32(&target, attrTableGlobal + 0xAB0)
+            let entryCount = (rcCount == 0 && entryCount32 > 0 && entryCount32 < 0x4000) ? Int(entryCount32) : 0x300
+            lines.append("attrNameTable ptr=\(hx(entriesPtr)) rc=\(rcEntries) count=\(entryCount) rcCount=\(rcCount)")
+            if rcEntries == 0 && isPtr(entriesPtr) {
+                let wanted: Set<String> = [
+                    "Character", "Health", "Stamina", "MaxHealth", "StaminaMax",
+                    "RedHealth", "HealthRegeneration", "Invincible", "IsInvincible"
+                ]
+                var foundNames: [String] = []
+                var seenNames = Set<String>()
+                var scannedEntries = 0
+                for (chunkAddr, buf) in readChunks(entriesPtr, entryCount * 0x20, 0x800) {
+                    let words = buf.count / 0x20
+                    for i in 0..<words {
+                        let eoff = i * 0x20
+                        let namePtr = rd64(buf, eoff)
+                        let nameLen = Int(rd32(buf, eoff + 8))
+                        let idx = rd32(buf, eoff + 0x10)
+                        if !isPtr(namePtr) || nameLen < 3 || nameLen > 40 || idx >= 0x2C8 { continue }
+                        let (nbuf, nr) = modReadBulk(&target, namePtr, nameLen * 2 + 2)
+                        if nr != 0 || nbuf.count < nameLen * 2 { continue }
+                        var ascii: [UInt8] = []
+                        var ok = true
+                        for j in 0..<nameLen {
+                            let u = UInt16(nbuf[j * 2]) | (UInt16(nbuf[j * 2 + 1]) << 8)
+                            if u < 32 || u > 126 { ok = false; break }
+                            ascii.append(UInt8(u))
+                        }
+                        if !ok { continue }
+                        let s = String(bytes: ascii, encoding: .utf8) ?? ""
+                        scannedEntries += 1
+                        if wanted.contains(s) && !seenNames.contains(s) {
+                            seenNames.insert(s)
+                            foundNames.append("\(s)=idx\(idx)@\(hx(chunkAddr + UInt64(eoff)))")
+                        }
+                    }
+                }
+                lines.append("attrNames(\(scannedEntries)): " + (foundNames.isEmpty ? "(none)" : foundNames.joined(separator: " | ")))
+            }
+
             if pawn != 0 {
                 let (ctorBuf, rcCtor) = modReadBulk(&target, pawn + 0xC80, 0x80)
                 if rcCtor == 0, ctorBuf.count >= 0x80 {
