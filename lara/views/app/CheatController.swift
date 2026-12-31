@@ -48,6 +48,7 @@ final class CheatController: ObservableObject {
     private var teleportEnabled = false
     private var gBaseAttack: Float = 0
     private var gBaseSnapshotAttack: Float = 0
+    private var gSnapshotAttackValid = false
 
     private let gameImageName = "MHMobile-IOS-Shipping"
 
@@ -113,7 +114,7 @@ final class CheatController: ObservableObject {
         if hasActiveCheat {
             if timer == nil {
                 let t = DispatchSource.makeTimerSource(queue: queue)
-                t.schedule(deadline: .now(), repeating: .milliseconds(150))
+                t.schedule(deadline: .now(), repeating: .milliseconds(100))
                 t.setEventHandler { [weak self] in
                     self?.applyActiveCheats()
                 }
@@ -194,10 +195,6 @@ final class CheatController: ObservableObject {
             writeAttr(&target, attrSet, slotIsInvincible, 1)
             writeAttr(&target, attrSet, slotMaxHealth, cheatMaxHealth)
             writeAttr(&target, attrSet, slotHealth, cheatMaxHealth)
-            let snapshot = resolveSnapshot(&target, pawn: pawn)
-            if snapshot != 0 {
-                writeSnapAttr(&target, snapshot, slotMaxHealth, cheatMaxHealth)
-            }
         }
 
         if unlimitedStaminaEnabled {
@@ -207,10 +204,12 @@ final class CheatController: ObservableObject {
 
         if damage2xEnabled, gBaseAttack > 0 {
             writeAttr(&target, attrSet, slotAttack, gBaseAttack * 2.0)
-            let snapshot = resolveSnapshot(&target, pawn: pawn)
-            if snapshot != 0 {
-                let baseSnap = gBaseSnapshotAttack > 0 ? gBaseSnapshotAttack : gBaseAttack
-                writeSnapAttr(&target, snapshot, slotAttack, baseSnap * 2.0)
+            if gSnapshotAttackValid {
+                let snapshot = resolveSnapshot(&target, pawn: pawn)
+                if snapshot != 0 {
+                    let baseSnap = gBaseSnapshotAttack > 0 ? gBaseSnapshotAttack : gBaseAttack
+                    writeSnapAttr(&target, snapshot, slotAttack, baseSnap * 2.0)
+                }
             }
         }
     }
@@ -383,10 +382,8 @@ final class CheatController: ObservableObject {
             let backHealth = readAttr(&target, attrSet, slotHealth)
             var snapOk = true
             if snapshot != 0 {
-                let rcSnap = writeSnapAttrRC(&target, snapshot, slotMaxHealth, cheatMaxHealth)
-                let backSnap = readSnapAttr(&target, snapshot, slotMaxHealth)
-                snapOk = rcSnap == 0 && (backSnap ?? 0) > cheatMaxHealth * 0.9
-                lines.append("step9 tulis snapshot MaxHealth[3]=\(fmt(cheatMaxHealth)) rc=\(rcSnap) readback=\(fmt(backSnap))")
+                let snapMax = readSnapAttr(&target, snapshot, slotMaxHealth)
+                lines.append("step9 snapshot MaxHealth[3] sebelum=\(fmt(snapMax)) (tidak ditulis; cukup attrSet)")
             } else {
                 lines.append("step9 snapshot TIDAK ketemu; MaxHealth hanya ditulis di attrSet")
             }
@@ -425,10 +422,6 @@ final class CheatController: ObservableObject {
             let backMax = readAttr(&target, attrSet, slotMaxHealth)
             let rcHealth = writeAttrRC(&target, attrSet, slotHealth, restoreHealth)
             let backHealth = readAttr(&target, attrSet, slotHealth)
-            let snapshot = resolveSnapshot(&target, pawn: pawn)
-            if snapshot != 0 {
-                writeSnapAttr(&target, snapshot, slotMaxHealth, restoreMax)
-            }
             lines.append("step5 restore Pawn+0x260=\(restore) rc=\(rcFlag) readback=\(flagBack)")
             lines.append("step6 restore Invincible[215]=\(fmt(backInv)) IsInvincible[533]=\(fmt(backIs))")
             lines.append("step7 restore MaxHealth[3]=\(fmt(restoreMax)) rc=\(rcMax) readback=\(fmt(backMax)); Health[241]=\(fmt(restoreHealth)) rc=\(rcHealth) readback=\(fmt(backHealth))")
@@ -488,7 +481,7 @@ final class CheatController: ObservableObject {
             lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Stamina MAX ON (Stamina[322]=StaminaMax[240]=9999)")
         } else {
             unlimitedStaminaEnabled = false
-            lines.append("step5 timer 150ms dihentikan; Stamina kembali dikelola game")
+            lines.append("step5 timer 100ms dihentikan; Stamina kembali dikelola game")
             lines.append("RESULT: BERHASIL - Stamina MAX OFF")
         }
         setStatus(lines.joined(separator: "\n"))
@@ -547,18 +540,22 @@ final class CheatController: ObservableObject {
             }
             gBaseAttack = atk
             gBaseSnapshotAttack = (snapAtk ?? 0) > 0 ? (snapAtk ?? atk) : atk
+            let snapMatches = snapAtk != nil && abs((snapAtk ?? 0) - atk) <= max(1.0, atk * 0.05)
+            gSnapshotAttackValid = snapshot != 0 && snapMatches
 
             let rcAttr = writeAttrRC(&target, attrSet, slotAttack, atk * 2.0)
             let backAttr = readAttr(&target, attrSet, slotAttack)
             lines.append("step6 tulis attrSet Attack[1]=\(fmt(atk * 2.0)) rc=\(rcAttr) readback=\(fmt(backAttr))")
 
             var snapOk = false
-            if snapshot != 0 {
+            if snapshot != 0 && snapMatches {
                 let baseSnap = gBaseSnapshotAttack
                 let rcSnap = writeSnapAttrRC(&target, snapshot, slotAttack, baseSnap * 2.0)
                 let backSnap = readSnapAttr(&target, snapshot, slotAttack)
                 lines.append("step7 tulis snapshot Attack[1]=\(fmt(baseSnap * 2.0)) rc=\(rcSnap) readback=\(fmt(backSnap))")
                 snapOk = rcSnap == 0 && (backSnap ?? 0) > baseSnap * 1.5
+            } else if snapshot != 0 {
+                lines.append("step7 snapshot Attack[1]=\(fmt(snapAtk)) beda dgn attrSet Attack[1]=\(fmt(atk)); snapshot tidak ditulis biar aman")
             } else {
                 lines.append("step7 snapshot TIDAK ketemu; damage formula kemungkinan tetap baca snapshot lama")
             }
@@ -566,7 +563,7 @@ final class CheatController: ObservableObject {
             damage2xEnabled = true
             let attrOk = rcAttr == 0 && (backAttr ?? 0) > atk * 1.5
             let ok = attrOk && snapOk
-            lines.append("step8 timer 150ms akan reassert attrSet Attack[1] + snapshot Attack[1]")
+            lines.append("step8 timer 100ms akan reassert attrSet Attack[1] + snapshot Attack[1]")
             lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage 2x ON (Attack[1] \(fmt(atk)) -> \(fmt(atk * 2.0)), snapshot \(fmt(snapAtk)) -> \(fmt(snapshot != 0 ? gBaseSnapshotAttack * 2.0 : nil)))")
         } else {
             let baseAtk = gBaseAttack > 0 ? gBaseAttack : (atk ?? 0)
@@ -585,6 +582,7 @@ final class CheatController: ObservableObject {
                 lines.append("step7 snapshot TIDAK ketemu; restore attrSet saja")
             }
             damage2xEnabled = false
+            gSnapshotAttackValid = false
             let ok = rcAttr == 0 && snapOk
             lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage 2x OFF")
         }

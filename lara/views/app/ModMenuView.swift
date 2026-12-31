@@ -129,7 +129,7 @@ struct ModMenuView: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Stamina MAX (Stamina[322] = 9999)")
-                        Text("Tulis Stamina[322] & StaminaMax[240] = 9999 tiap 150ms.")
+                        Text("Tulis Stamina[322] & StaminaMax[240] = 9999 tiap 100ms.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -146,7 +146,7 @@ struct ModMenuView: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Damage 2x")
-                        Text("Attack[1] attrSet + snapshot combat dikali 2 tiap 150ms (balik saat OFF).")
+                        Text("Attack[1] attrSet + snapshot combat dikali 2 tiap 100ms (balik saat OFF).")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -542,7 +542,7 @@ struct ModMenuView: View {
 
             func hx(_ v: UInt64) -> String { "0x" + String(v, radix: 16) }
             var lines: [String] = []
-            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=62")
+            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=63")
 
             let gworldAddr = base + 0xCE4F450
             let (gworld, rcGW) = modRead64(&target, gworldAddr)
