@@ -695,6 +695,24 @@ struct ModMenuView: View {
             var attrCandidates: [UInt64] = []
             var attrSeen = Set<UInt64>()
             var objCandidates: [(UInt64, String)] = []
+            // Resolve UE FObjectPtr handle (24-byte entries in object array) to raw object.
+            func resolveObjRef(_ handleAddr: UInt64) -> UInt64 {
+                let (h0, rc0) = modRead32(&target, handleAddr)
+                let (serial, rc1) = modRead32(&target, handleAddr + 4)
+                guard rc0 == 0, rc1 == 0, serial != 0, (h0 & 0x8000_0000) == 0 else { return 0 }
+                let (cnt, rcC) = modRead32(&target, base + 0xCE08000 + 0x5DC)
+                guard rcC == 0, h0 < cnt else { return 0 }
+                let (arr, rcA) = modRead64(&target, base + 0xCE08000 + 0x5C8)
+                guard rcA == 0, isPtr(arr) else { return 0 }
+                let (chunk, rcCh) = modRead64(&target, arr + UInt64(h0 >> 16) * 8)
+                guard rcCh == 0, isPtr(chunk) else { return 0 }
+                let ent = chunk + UInt64(h0 & 0xFFFF) * 0x18
+                let (flags, rcF) = modRead32(&target, ent + 8)
+                let (ser2, rcS2) = modRead32(&target, ent + 0x10)
+                guard rcF == 0, rcS2 == 0, (flags & 0x1020_0000) == 0, ser2 == serial else { return 0 }
+                let (obj, rcO) = modRead64(&target, ent)
+                return rcO == 0 ? obj : 0
+            }
             func addAttrCand(_ obj: UInt64, _ tag: String) {
                 guard obj != 0, !attrSeen.contains(obj), attrCandidates.count < 12 else { return }
                 let (vt, rc) = modRead64(&target, obj)
@@ -720,7 +738,12 @@ struct ModMenuView: View {
                         let (d8, rcD8) = modRead64(&target, v + 0xD8)
                         var extra = "vt=+\(hx(vt - base))"
                         if rcA == 0 && raw10fc != 0 {
+                            let resolved = resolveObjRef(v + 0x10FC)
                             extra += " c10fc=\(hx(raw10fc))"
+                            if resolved != 0 {
+                                extra += " ->\(hx(resolved))"
+                                addAttrCand(resolved, "\(label)+\(hx(addr - obj))->10fc")
+                            }
                         }
                         if rcD8 == 0 && isPtr(d8) {
                             extra += " d8=\(hx(d8))"
@@ -735,9 +758,19 @@ struct ModMenuView: View {
                 }
             }
             if pawn != 0 {
+                let pRes = resolveObjRef(pawn + 0x10FC)
+                let (pRaw, _) = modRead64(&target, pawn + 0x10FC)
+                lines.append("pawn.10fc raw=\(hx(pRaw)) resolved=\(hx(pRes))")
+                if pRes != 0 { addAttrCand(pRes, "pawn->10fc") }
                 let (d8, rcD8) = modRead64(&target, pawn + 0xD8)
                 if rcD8 == 0 && isPtr(d8) { addAttrCand(d8, "pawn+d8") }
                 scanPointers(pawn, "pawn", 0x2000, 35)
+            }
+            for (obj, label) in [(controller, "ctrl"), (pstate, "ps")] where obj != 0 {
+                let r = resolveObjRef(obj + 0x10FC)
+                let (raw, _) = modRead64(&target, obj + 0x10FC)
+                lines.append("\(label).10fc raw=\(hx(raw)) resolved=\(hx(r))")
+                if r != 0 { addAttrCand(r, "\(label)->10fc") }
             }
             scanPointers(controller, "ctrl", 0x2000, 25)
             if pstate != 0 { scanPointers(pstate, "ps", 0x1000, 15) }
