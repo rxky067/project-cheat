@@ -543,7 +543,7 @@ struct ModMenuView: View {
 
             func hx(_ v: UInt64) -> String { "0x" + String(v, radix: 16) }
             var lines: [String] = []
-            lines.append("dbg base=\(hx(base)) size=\(hx(size))")
+            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=55")
 
             let gworldAddr = base + 0xCE4F450
             let (gworld, rcGW) = modRead64(&target, gworldAddr)
@@ -656,7 +656,21 @@ struct ModMenuView: View {
                 var foundNames: [String] = []
                 var seenNames = Set<String>()
                 var scannedEntries = 0
-                for (chunkAddr, buf) in readChunks(entriesPtr, entryCount * 0x20, 0x800) {
+                let entryChunks = readChunks(entriesPtr, entryCount * 0x20, 0x800)
+                lines.append("attrChunks=\(entryChunks.count) bytes=\(entryChunks.reduce(0) { $0 + $1.1.count })")
+                if let (_, b0) = entryChunks.first, b0.count >= 0x80 {
+                    let w0 = (0..<4).map { hx(rd64(b0, $0 * 8)) }.joined(separator: " ")
+                    let w1 = (4..<8).map { hx(rd64(b0, $0 * 8)) }.joined(separator: " ")
+                    let w2 = (8..<12).map { hx(rd64(b0, $0 * 8)) }.joined(separator: " ")
+                    lines.append("attrEntry0: \(w0) | \(w1) | \(w2)")
+                    if b0.count >= 0x60 {
+                        let w3 = (12..<16).map { hx(rd64(b0, $0 * 8)) }.joined(separator: " ")
+                        let w4 = (16..<20).map { hx(rd64(b0, $0 * 8)) }.joined(separator: " ")
+                        let w5 = (20..<24).map { hx(rd64(b0, $0 * 8)) }.joined(separator: " ")
+                        lines.append("attrEntry1: \(w3) | \(w4) | \(w5)")
+                    }
+                }
+                for (chunkAddr, buf) in entryChunks {
                     let words = buf.count / 0x20
                     for i in 0..<words {
                         let eoff = i * 0x20
@@ -665,6 +679,9 @@ struct ModMenuView: View {
                         let idx = rd32(buf, eoff + 0x10)
                         // Wide FName strings only need 2-byte alignment, not 8.
                         let namePtrOk = namePtr >= 0x100000000 && namePtr < 0x0000800000000000 && (namePtr & 1) == 0
+                        if scannedEntries < 3 {
+                            lines.append("attrE[\(i)] namePtr=\(hx(namePtr)) len=\(nameLen) idx=\(idx) ok=\(namePtrOk ? 1 : 0)")
+                        }
                         if !namePtrOk || nameLen < 3 || nameLen > 40 || idx >= 0x2C8 { continue }
                         let (nbuf, nr) = modReadBulk(&target, namePtr, nameLen * 2 + 2)
                         if nr != 0 || nbuf.count < nameLen * 2 { continue }
@@ -744,6 +761,7 @@ struct ModMenuView: View {
                         if count >= limit || ptrLines.count >= 70 { return }
                         let v = rd64(buf, i * 8)
                         guard isPtr(v) else { continue }
+                        let elemOff = addr + UInt64(i * 8) - obj
                         let (vt, rcV) = modRead64(&target, v)
                         guard rcV == 0, vt >= base, vt < base + size else { continue }
                         let (raw10fc, rcA) = modRead64(&target, v + 0x10FC)
@@ -754,17 +772,17 @@ struct ModMenuView: View {
                             extra += " c10fc=\(hx(raw10fc))"
                             if resolved != 0 {
                                 extra += " ->\(hx(resolved))"
-                                addAttrCand(resolved, "\(label)+\(hx(addr - obj))->10fc")
+                                addAttrCand(resolved, "\(label)+\(hx(elemOff))->10fc")
                             }
                         }
                         if rcD8 == 0 && isPtr(d8) {
                             extra += " d8=\(hx(d8))"
-                            addAttrCand(d8, "\(label)+\(hx(addr - obj))->d8")
+                            addAttrCand(d8, "\(label)+\(hx(elemOff))->d8")
                         }
                         if objCandidates.count < 80 {
-                            objCandidates.append((v, "\(label)+\(hx(addr - obj))"))
+                            objCandidates.append((v, "\(label)+\(hx(elemOff))"))
                         }
-                        ptrLines.append("  \(label)+\(hx(addr - obj)) -> \(hx(v)) \(extra)")
+                        ptrLines.append("  \(label)+\(hx(elemOff)) -> \(hx(v)) \(extra)")
                         count += 1
                     }
                 }
@@ -810,7 +828,7 @@ struct ModMenuView: View {
                             guard isPtr(w) else { continue }
                             let (wvt, rcW) = modRead64(&target, w)
                             guard rcW == 0, wvt >= base, wvt < base + size else { continue }
-                            let tag = "\(label)+\(hx(addr - obj))->[\(j)]"
+                            let tag = "\(label)+\(hx(addr + UInt64(i * 8) - obj))->[\(j)]"
                             let (wd8, rcWD8) = modRead64(&target, w + 0xD8)
                             if rcWD8 == 0 && isPtr(wd8) { addAttrCand(wd8, tag + "->d8") }
                             if objCandidates.count < 120 { objCandidates.append((w, tag)) }
