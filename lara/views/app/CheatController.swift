@@ -602,8 +602,10 @@ final class CheatController: ObservableObject {
         guard isPtr(attrSet) else { return false }
         guard let maxH = readAttr(&target, attrSet, slotMaxHealth),
               maxH.isFinite, maxH >= 1, maxH <= 100_000_000 else { return false }
+        // Attack[1] bisa sudah discale cheat sampai cap 2.000.000.000;
+        // jangan tolak attrSet yang valid cuma karena nilainya sudah besar.
         guard let atk = readAttr(&target, attrSet, slotAttack),
-              atk.isFinite, atk >= 1, atk <= 100_000_000 else { return false }
+              atk.isFinite, atk >= 1, atk <= maxDamageValue * 1.01 else { return false }
         guard let sta = readAttr(&target, attrSet, slotStaminaMax),
               sta.isFinite, sta >= 1, sta <= 10_000_000 else { return false }
         return true
