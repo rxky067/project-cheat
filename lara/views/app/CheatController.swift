@@ -64,6 +64,7 @@ final class CheatController: ObservableObject {
     private var teleportEnabled = false
     private var gBaseAttack: Float = 0
     private var gBaseAttackFactors: [Float] = []
+    private var gBaseAttackFactorsRaw: [Float] = []
     private var gBaseAttackPctFactors: [Float] = []
     private var gBaseAttackFactorAttrSet: UInt64 = 0
     private var gAppliedDamageScale: Float = 1
@@ -284,6 +285,7 @@ final class CheatController: ObservableObject {
             let (v, rc) = readFactorRC(&target, attrSet, idx)
             guard rc == 0, let v else {
                 gBaseAttackFactors = []
+                gBaseAttackFactorsRaw = []
                 gBaseAttackPctFactors = []
                 gBaseAttackFactorAttrSet = 0
                 return (false, detail + "F\(idx)=GAGAL rc=\(rc); ")
@@ -300,6 +302,15 @@ final class CheatController: ObservableObject {
                 pct = []
                 break
             }
+        }
+        gBaseAttackFactorsRaw = values
+        // Di hunt baru kadang factor F1..F5 masih 0 saat reacquire, padahal
+        // Attack[1] sudah terisi (contoh 786). Kalau dipakai 0, factor yang
+        // ditulis juga 0 dan damage jadi tidak keluar. Fallback F1=Attack[1].
+        let rawSum = values.reduce(0, +)
+        if rawSum <= 0, let atk = readAttr(&target, attrSet, slotAttack), atk.isFinite, atk > 0 {
+            values = [atk, 0, 0, 0, 0]
+            detail += "FALLBACK F1=Attack[1]=\(fmt(atk)) (raw factor 0) "
         }
         gBaseAttackFactors = values
         gBaseAttackPctFactors = pct
@@ -365,10 +376,11 @@ final class CheatController: ObservableObject {
         guard gBaseAttackFactors.count == attackFactorIndices.count else {
             return (false, "base factor tidak tersimpan")
         }
+        let restoreValues = gBaseAttackFactorsRaw.count == attackFactorIndices.count ? gBaseAttackFactorsRaw : gBaseAttackFactors
         var ok = true
         var detail = ""
         for (i, idx) in attackFactorIndices.enumerated() {
-            let base = gBaseAttackFactors[i]
+            let base = restoreValues[i]
             let rc = writeFactorRC(&target, attrSet, idx, base)
             let (back, rcBack) = readFactorRC(&target, attrSet, idx)
             let tol = max(0.01, abs(base) * 0.005)
@@ -545,7 +557,8 @@ final class CheatController: ObservableObject {
             let reScale = effectiveDamageScale(for: gDamageMultiplier)
             let reAtk = min(gBaseAttack * reScale, maxDamageValue)
             let baseFactorSum = gBaseAttackFactors.reduce(0, +)
-            setStatus("[Cheat] reacquire setelah loading: pawn \(hex(oldPawn)) -> \(hex(pawn)), attrSet \(hex(oldAttrSet)) -> \(hex(attrSet)); baseAttack=\(fmt(gBaseAttack)) baseFactorSum=\(fmt(baseFactorSum)) scale=\(fmt(reScale)) scaledAttack=\(fmt(reAtk)) snapshot=\(hex(snapForLog)); cheat diaktifkan ulang")
+            let rawFactorSum = gBaseAttackFactorsRaw.reduce(0, +)
+            setStatus("[Cheat] reacquire setelah loading: pawn \(hex(oldPawn)) -> \(hex(pawn)), attrSet \(hex(oldAttrSet)) -> \(hex(attrSet)); baseAttack=\(fmt(gBaseAttack)) rawFactorSum=\(fmt(rawFactorSum)) usedFactorSum=\(fmt(baseFactorSum)) scale=\(fmt(reScale)) scaledAttack=\(fmt(reAtk)) snapshot=\(hex(snapForLog)); cheat diaktifkan ulang")
         } else if lastPawn == 0 {
             lastPawn = pawn
             lastAttrSet = attrSet
@@ -1167,6 +1180,7 @@ final class CheatController: ObservableObject {
             damage2xEnabled = false
             gSnapshotAttackValid = false
             gBaseAttackFactors = []
+            gBaseAttackFactorsRaw = []
             gBaseAttackPctFactors = []
             gBaseAttackFactorAttrSet = 0
             gAppliedDamageScale = 1
