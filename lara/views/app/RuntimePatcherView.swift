@@ -10,7 +10,7 @@ struct RuntimePatcherView: View {
     @State private var anogsMode: Int = 0
     @State private var log: String = ""
     @State private var isBusy: Bool = false
-    @ObservedObject private var cheat = CheatPanelController.shared
+    @ObservedObject private var cheat = CheatController.shared
 
     var body: some View {
         ScrollView {
@@ -119,7 +119,7 @@ struct RuntimePatcherView: View {
                             Button {
                                 cheat.directToggle(1, pid: targetPid, expectedProc: attachedProc)
                             } label: {
-                                Label(cheat.directInvincibleOn ? "Invincible: ON" : "Invincible: OFF", systemImage: "shield")
+                                Label(cheat.invincibleOn ? "Invincible: ON" : "Invincible: OFF", systemImage: "shield")
                             }
                             .buttonStyle(.bordered)
                             .disabled(!attached || isBusy)
@@ -127,7 +127,7 @@ struct RuntimePatcherView: View {
                             Button {
                                 cheat.directToggle(4, pid: targetPid, expectedProc: attachedProc)
                             } label: {
-                                Label(cheat.directStaminaOn ? "Stamina: ON" : "Stamina: MAX", systemImage: "figure.run")
+                                Label(cheat.unlimitedStaminaOn ? "Stamina: ON" : "Stamina: MAX", systemImage: "figure.run")
                             }
                             .buttonStyle(.bordered)
                             .disabled(!attached || isBusy)
@@ -136,7 +136,7 @@ struct RuntimePatcherView: View {
                             Button {
                                 cheat.directToggle(5, pid: targetPid, expectedProc: attachedProc)
                             } label: {
-                                Label(cheat.directDamage2xOn ? "Damage: 2x" : "Damage: 1x", systemImage: "bolt")
+                                Label(cheat.damage2xOn ? "Damage: 2x" : "Damage: 1x", systemImage: "bolt")
                             }
                             .buttonStyle(.bordered)
                             .disabled(!attached || isBusy)
@@ -144,7 +144,7 @@ struct RuntimePatcherView: View {
                             Button {
                                 cheat.directToggle(6, pid: targetPid, expectedProc: attachedProc)
                             } label: {
-                                Label(cheat.directTeleportOn ? "Teleport: ON" : "Teleport: OFF", systemImage: "location")
+                                Label(cheat.teleportOn ? "Teleport: ON" : "Teleport: OFF", systemImage: "location")
                             }
                             .buttonStyle(.bordered)
                             .disabled(!attached || isBusy)

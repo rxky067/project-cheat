@@ -102,21 +102,6 @@ func cy_stagestrip_running() -> Bool
 @_silgen_name("cy_stagestrip_forget")
 func cy_stagestrip_forget()
 
-@_silgen_name("cy_cheatpanel_start")
-func cy_cheatpanel_start(_ proc: UnsafeMutableRawPointer?) -> Bool
-@_silgen_name("cy_cheatpanel_poll")
-func cy_cheatpanel_poll(_ proc: UnsafeMutableRawPointer?) -> Int32
-@_silgen_name("cy_cheatpanel_set_status")
-func cy_cheatpanel_set_status(_ proc: UnsafeMutableRawPointer?, _ text: UnsafePointer<CChar>?) -> Bool
-@_silgen_name("cy_cheatpanel_set_button_title")
-func cy_cheatpanel_set_button_title(_ proc: UnsafeMutableRawPointer?, _ command: Int32, _ title: UnsafePointer<CChar>?) -> Bool
-@_silgen_name("cy_cheatpanel_stop")
-func cy_cheatpanel_stop(_ proc: UnsafeMutableRawPointer?) -> Bool
-@_silgen_name("cy_cheatpanel_forget")
-func cy_cheatpanel_forget()
-
-
-
 @_silgen_name("cy_lockedpreviews_apply")
 func cy_lockedpreviews_apply(_ proc: UnsafeMutableRawPointer?) -> Bool
 @_silgen_name("cy_lockedpreviews_stop")
