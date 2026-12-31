@@ -236,14 +236,16 @@ struct ModMenuView: View {
             }
             .padding(.vertical, 4)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .cheatLog)) { note in
+            if let line = note.object as? String {
+                appendLog("[Cheat] \(line.replacingOccurrences(of: "\n", with: " | "))")
+            }
+        }
         .onAppear { store.syncRuntime(proc: expectedProc) }
         .onChange(of: expectedProc) { newProc in
             store.syncRuntime(proc: newProc)
         }
-        .onChange(of: cheat.logTick) { _ in
-            let line = cheat.status.replacingOccurrences(of: "\n", with: " | ")
-            appendLog("[Cheat] \(line)")
-        }
+
     }
 
     private static let invincibleId = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
@@ -538,7 +540,7 @@ struct ModMenuView: View {
 
             func hx(_ v: UInt64) -> String { "0x" + String(v, radix: 16) }
             var lines: [String] = []
-            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=58")
+            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=59")
 
             let gworldAddr = base + 0xCE4F450
             let (gworld, rcGW) = modRead64(&target, gworldAddr)
@@ -655,10 +657,14 @@ struct ModMenuView: View {
                     bytes.reserveCapacity(len)
                     for j in 0..<len {
                         let u = UInt16(buf[off + j * 2]) | (UInt16(buf[off + j * 2 + 1]) << 8)
+                        if u == 0 {
+                            if j == len - 1 { break }
+                            return nil
+                        }
                         if u < 32 || u > 126 { return nil }
                         bytes.append(UInt8(u))
                     }
-                    return String(bytes: bytes, encoding: .utf8)
+                    return bytes.isEmpty ? nil : String(bytes: bytes, encoding: .utf8)
                 }
                 func decodeAnsi(_ buf: [UInt8], _ off: Int, _ len: Int) -> String? {
                     guard len > 0, buf.count >= off + len else { return nil }
@@ -666,10 +672,14 @@ struct ModMenuView: View {
                     bytes.reserveCapacity(len)
                     for j in 0..<len {
                         let u = buf[off + j]
+                        if u == 0 {
+                            if j == len - 1 { break }
+                            return nil
+                        }
                         if u < 32 || u > 126 { return nil }
                         bytes.append(u)
                     }
-                    return String(bytes: bytes, encoding: .utf8)
+                    return bytes.isEmpty ? nil : String(bytes: bytes, encoding: .utf8)
                 }
                 func decodeName(_ buf: [UInt8], _ len: Int) -> String? {
                     for off in [0, 2, 4, 6, 8] {

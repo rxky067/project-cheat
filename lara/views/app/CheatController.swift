@@ -55,9 +55,10 @@ final class CheatController: ObservableObject {
 
     func directToggle(_ command: Int, pid: Int32, expectedProc: UInt64) {
         guard pid > 0, expectedProc != 0 else {
-            status = "Attach game dulu."
+            setStatus("Attach game dulu.")
             return
         }
+        setStatus("Toggle cmd=\(command) pid=\(pid)…")
         self.targetPid = pid
         self.expectedProc = expectedProc
         ensureKeepAlive()
@@ -113,7 +114,7 @@ final class CheatController: ObservableObject {
     }
 
     private func applyActiveCheats() {
-        guard unlimitedStaminaEnabled || damage2xEnabled else { return }
+        guard unlimitedStaminaEnabled || damage2xEnabled || invincibleFlagOn else { return }
         guard let attached = attachGame() else { return }
         var target = attached.0
         let base = attached.1
@@ -121,6 +122,17 @@ final class CheatController: ObservableObject {
         guard let pawn = resolved.pawn else { return }
         let attrSet = resolveAttrSet(&target, pawn: pawn)
         guard attrSet != 0 else { return }
+
+        if invincibleFlagOn {
+            let maxAddr = attrSet + UInt64(0x1ed8 + 2 * 4)
+            let (buf, rc) = modReadBulk(&target, maxAddr, 4)
+            if rc == 0, buf.count >= 4 {
+                var maxH = readFloatLE(buf, 0)
+                if maxH.isFinite, maxH > 0 {
+                    _ = pr_write_buf(&target, attrSet + UInt64(0x1ed8 + 1 * 4), &maxH, 4)
+                }
+            }
+        }
 
         if unlimitedStaminaEnabled {
             var big: Float = 9999.0
@@ -160,6 +172,7 @@ final class CheatController: ObservableObject {
         DispatchQueue.main.async { [weak self] in
             self?.status = text
             self?.logTick += 1
+            NotificationCenter.default.post(name: .cheatLog, object: text)
         }
         laramgr.shared.logmsg("[Cheat] \(text.replacingOccurrences(of: "\n", with: " | "))")
     }
@@ -240,7 +253,7 @@ final class CheatController: ObservableObject {
             invincibleFlagOn = false
         }
         let state = invincibleFlagOn ? "ON" : "OFF"
-        setStatus("Invincible \(state)\nflag=\(verify) @\(hex(addr))")
+        setStatus("Invincible \(state)\nflag=\(verify) @\(hex(addr)) + refill Health")
     }
 
     private func toggleUnlimitedStamina() {
@@ -344,4 +357,8 @@ final class CheatController: ObservableObject {
         }
         _ = pawn
     }
+}
+
+extension Notification.Name {
+    static let cheatLog = Notification.Name("lara.cheat.log")
 }
