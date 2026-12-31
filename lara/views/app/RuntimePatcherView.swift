@@ -121,8 +121,22 @@ struct RuntimePatcherView: View {
                     .frame(minHeight: 160)
                 }
 
-                Button("Clear Log") { log = "" }
+                HStack(spacing: 10) {
+                    Button {
+                        #if targetEnvironment(macCatalyst)
+                        NSPasteboard.general.setString(log, forType: .string)
+                        #else
+                        UIPasteboard.general.string = log
+                        #endif
+                        appendLog("log: di-copy ke clipboard")
+                    } label: {
+                        Label("Copy All Log", systemImage: "doc.on.doc")
+                    }
                     .buttonStyle(.bordered).font(.caption)
+
+                    Button("Clear Log") { log = "" }
+                        .buttonStyle(.bordered).font(.caption)
+                }
             }
             .padding()
         }
