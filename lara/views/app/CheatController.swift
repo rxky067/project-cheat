@@ -460,7 +460,6 @@ final class CheatController: ObservableObject {
         }
         return (0, "scan pawn tidak ketemu attrSet")
     }
-    }
 
     private func resolveSnapshot(_ target: inout pa_target_t, pawn: UInt64) -> UInt64 {
         resolveSnapshotInfo(&target, pawn: pawn).0
