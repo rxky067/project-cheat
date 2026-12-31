@@ -52,6 +52,7 @@ final class CheatController: ObservableObject {
     private var gSnapshotAttackValid = false
     private var lastPawn: UInt64 = 0
     private var lastAttrSet: UInt64 = 0
+    private var lastController: UInt64 = 0
     private var lastApplyError: String = ""
 
     private let gameImageName = "MHMobile-IOS-Shipping"
@@ -226,7 +227,28 @@ final class CheatController: ObservableObject {
         var target = attached.0
         let base = attached.1
         let resolved = modResolvePawn(&target, base: base)
-        guard let pawn = resolved.pawn else {
+        var pawn: UInt64 = 0
+        if let p = resolved.pawn {
+            pawn = p
+            lastController = resolved.controller
+        } else if lastController != 0 {
+            // Fallback kalau GWorld lagi transisi: coba controller terakhir yang valid.
+            for off: UInt64 in [0x3E8, 0x3F0] {
+                let (cand, rc) = modRead64(&target, lastController + off)
+                if rc == 0, isPtr(cand) {
+                    let (back, rcBack) = modRead64(&target, cand + 0x3D8)
+                    let (vt, rcVt) = modRead64(&target, cand)
+                    if (rcBack == 0 && back == lastController) || (rcVt == 0 && vt == base + 0xC596130) {
+                        pawn = cand
+                        break
+                    }
+                }
+            }
+            guard pawn != 0 else {
+                logApplyErrorOnce("pawn belum ketemu saat reapply: \(resolved.error ?? "unknown")")
+                return
+            }
+        } else {
             logApplyErrorOnce("pawn belum ketemu saat reapply: \(resolved.error ?? "unknown")")
             return
         }
@@ -429,6 +451,7 @@ final class CheatController: ObservableObject {
             setStatus(lines.joined(separator: "\n"))
             return
         }
+        lastController = resolved.controller
         lines.append("step2 pawn controller=\(hex(resolved.controller)) pawn=\(hex(pawn))")
 
         let attr = resolveAttrSetInfo(&target, pawn: pawn)
@@ -533,6 +556,7 @@ final class CheatController: ObservableObject {
             setStatus(lines.joined(separator: "\n"))
             return
         }
+        lastController = resolved.controller
         lines.append("step2 pawn controller=\(hex(resolved.controller)) pawn=\(hex(pawn))")
 
         let attr = resolveAttrSetInfo(&target, pawn: pawn)
@@ -590,6 +614,7 @@ final class CheatController: ObservableObject {
             setStatus(lines.joined(separator: "\n"))
             return
         }
+        lastController = resolved.controller
         lines.append("step2 pawn controller=\(hex(resolved.controller)) pawn=\(hex(pawn))")
 
         let attr = resolveAttrSetInfo(&target, pawn: pawn)
@@ -675,6 +700,7 @@ final class CheatController: ObservableObject {
             setStatus(lines.joined(separator: "\n"))
             return
         }
+        lastController = resolved.controller
         lines.append("step2 pawn controller=\(hex(resolved.controller)) pawn=\(hex(pawn))")
         lines.append("step3 offset posisi player & marker masih pending (belum ditulis)")
         teleportEnabled = turningOn

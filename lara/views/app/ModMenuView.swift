@@ -542,7 +542,7 @@ struct ModMenuView: View {
 
             func hx(_ v: UInt64) -> String { "0x" + String(v, radix: 16) }
             var lines: [String] = []
-            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=69")
+            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=70")
 
             let gworldAddr = base + 0xCE4F450
             let (gworld, rcGW) = modRead64(&target, gworldAddr)
@@ -1080,36 +1080,57 @@ struct ModMenuView: View {
 
 func modResolvePawn(_ target: inout pa_target_t, base: UInt64)
     -> (controller: UInt64, pawn: UInt64?, error: String?) {
-    let (gworld, rcGW) = modRead64(&target, base + 0xCE4F450)
-    guard rcGW == 0, gworld != 0 else { return (0, nil, "GWorld rc=\(rcGW)") }
-    let (gi, rcGI) = modRead64(&target, gworld + 0x1F8)
-    guard rcGI == 0, gi != 0 else { return (0, nil, "GameInstance rc=\(rcGI)") }
-    let (lpData, rcLPData) = modRead64(&target, gi + 0x38)
-    let (lpCount, rcLPCount) = modRead32(&target, gi + 0x40)
-    guard rcLPData == 0, rcLPCount == 0, lpData != 0, lpCount > 0 else {
-        return (0, nil, "LocalPlayers rc=\(rcLPData)/\(rcLPCount) count=\(lpCount)")
+    let (gworldRaw, rcGW) = modRead64(&target, base + 0xCE4F450)
+    guard rcGW == 0, gworldRaw != 0 else { return (0, nil, "GWorld rc=\(rcGW)") }
+
+    // GWorld kadang balik tanpa bit tinggi heap (mis. 0x17b9b8020 -> 0x717b9b8020)
+    // setelah loading/match. Coba kandidat normal dulu, lalu kandidat + high heap bits.
+    var worlds: [UInt64] = [gworldRaw]
+    let hiOr = gworldRaw | 0x7000000000
+    if hiOr != gworldRaw { worlds.append(hiOr) }
+    let hiAdd = gworldRaw + 0x7000000000
+    if hiAdd != gworldRaw && !worlds.contains(hiAdd) { worlds.append(hiAdd) }
+
+    var lastError = "GWorld invalid"
+    for gw in worlds {
+        let (gi, rcGI) = modRead64(&target, gw + 0x1F8)
+        if rcGI != 0 || gi == 0 {
+            lastError = "GameInstance rc=\(rcGI) gw=\(String(gw, radix: 16))"
+            continue
+        }
+        let (lpData, rcLPData) = modRead64(&target, gi + 0x38)
+        let (lpCount, rcLPCount) = modRead32(&target, gi + 0x40)
+        if rcLPData != 0 || rcLPCount != 0 || lpData == 0 || lpCount == 0 {
+            lastError = "LocalPlayers rc=\(rcLPData)/\(rcLPCount) count=\(lpCount)"
+            continue
+        }
+        let (lp0, rcLP0) = modRead64(&target, lpData)
+        if rcLP0 != 0 || lp0 == 0 {
+            lastError = "LocalPlayer rc=\(rcLP0)"
+            continue
+        }
+        let (controller, rcCtrl) = modRead64(&target, lp0 + 0x30)
+        if rcCtrl != 0 || controller == 0 {
+            lastError = "Controller rc=\(rcCtrl)"
+            continue
+        }
+        let (pawn, rcPawn) = modRead64(&target, controller + 0x3E8)
+        if rcPawn == 0, pawn != 0 {
+            let (back, rcBack) = modRead64(&target, pawn + 0x3D8)
+            if rcBack == 0, back == controller { return (controller, pawn, nil) }
+            let (vt, rcVt) = modRead64(&target, pawn)
+            if rcVt == 0, vt == base + 0xC596130 { return (controller, pawn, nil) }
+        }
+        let (weak, rcWeak) = modRead64(&target, controller + 0x3F0)
+        if rcWeak == 0, weak != 0 {
+            let (back2, rcBack2) = modRead64(&target, weak + 0x3D8)
+            if rcBack2 == 0, back2 == controller { return (controller, weak, nil) }
+            let (vt2, rcVt2) = modRead64(&target, weak)
+            if rcVt2 == 0, vt2 == base + 0xC596130 { return (controller, weak, nil) }
+        }
+        lastError = "Pawn rc=\(rcPawn) back mismatch"
     }
-    let (lp0, rcLP0) = modRead64(&target, lpData)
-    guard rcLP0 == 0, lp0 != 0 else { return (0, nil, "LocalPlayer rc=\(rcLP0)") }
-    let (controller, rcCtrl) = modRead64(&target, lp0 + 0x30)
-    guard rcCtrl == 0, controller != 0 else { return (0, nil, "Controller rc=\(rcCtrl)") }
-    let (pawn, rcPawn) = modRead64(&target, controller + 0x3E8)
-    if rcPawn == 0, pawn != 0 {
-        let (back, rcBack) = modRead64(&target, pawn + 0x3D8)
-        if rcBack == 0, back == controller { return (controller, pawn, nil) }
-        // Saat transisi/loading, back-pointer kadang belum sinkron. Cek vtable pawn.
-        let (vt, rcVt) = modRead64(&target, pawn)
-        if rcVt == 0, vt == base + 0xC596130 { return (controller, pawn, nil) }
-    }
-    // Fallback: weak pawn di controller+0x3F0 (dipakai beberapa pawn saat map baru).
-    let (weak, rcWeak) = modRead64(&target, controller + 0x3F0)
-    if rcWeak == 0, weak != 0 {
-        let (back2, rcBack2) = modRead64(&target, weak + 0x3D8)
-        if rcBack2 == 0, back2 == controller { return (controller, weak, nil) }
-        let (vt2, rcVt2) = modRead64(&target, weak)
-        if rcVt2 == 0, vt2 == base + 0xC596130 { return (controller, weak, nil) }
-    }
-    return (controller, nil, "Pawn rc=\(rcPawn) back mismatch")
+    return (0, nil, lastError)
 }
 
 func modRead64(_ target: inout pa_target_t, _ addr: UInt64) -> (UInt64, Int32) {
