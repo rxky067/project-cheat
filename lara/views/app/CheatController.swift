@@ -35,6 +35,12 @@ final class CheatController: ObservableObject {
     private let slotIsInvincible: UInt64 = 533
     private let cheatMaxHealth: Float = 9_999_999
 
+    // ArashiAttributeComponent factor array at attrSet+0x3F0.
+    // EArashiAttributeFactor: 1..4 = AttackCharacter/Weapon/Armor/ArtifactBasis,
+    // 5 = AttackBonus. Combat damage snapshot copies these factors, not attrSet Attack[1].
+    private let factorArrayOffset: UInt64 = 0x3F0
+    private let attackFactorIndices: [UInt64] = [1, 2, 3, 4, 5]
+
     private let queue = DispatchQueue(label: "com.roooot.lara.cheat")
     private let pauseLock = NSLock()
     private var pausedForBackground = false
@@ -54,6 +60,8 @@ final class CheatController: ObservableObject {
     private var gDamageMultiplier = 2
     private var teleportEnabled = false
     private var gBaseAttack: Float = 0
+    private var gBaseAttackFactors: [Float] = []
+    private var gBaseAttackFactorAttrSet: UInt64 = 0
     private var gBaseSnapshotAttack: Float = 0
     private var gSnapshotAttackValid = false
     private var lastPawn: UInt64 = 0
@@ -176,7 +184,7 @@ final class CheatController: ObservableObject {
         if hasActiveCheat {
             if timer == nil {
                 let t = DispatchSource.makeTimerSource(queue: queue)
-                t.schedule(deadline: .now(), repeating: .milliseconds(150))
+                t.schedule(deadline: .now(), repeating: .milliseconds(50))
                 t.setEventHandler { [weak self] in
                     self?.applyActiveCheats()
                 }
@@ -215,9 +223,9 @@ final class CheatController: ObservableObject {
         _ = writeAttrRC(&target, attrSet, slot, value)
     }
 
-    // Combat snapshot: pawn+0x5F8 -> component, component+0x410 -> snapshot.
-    // Snapshot base attributes live at snapshot+0x28 + slot*4 (slots 0..210),
-    // copied from attrSet+0x1ED8. Damage formula reads this snapshot, not live attrSet.
+    // Combat snapshot: pawn+0x5F8 -> damage parameter, +0x400 -> ArashiCombatAttributeSnapshotWrapper.
+    // Factor array lives at wrapper+0x28 + factorIndex*4, copied from attrSet+0x3F0.
+    // Damage formula reads this factor array (indices 1..5 attack, 40/41 phys, 42/43 etc), not attrSet Attack[1].
     private func readSnapAttrRC(_ target: inout pa_target_t, _ snapshot: UInt64, _ slot: UInt64) -> (Float?, Int32) {
         let (buf, rc) = modReadBulk(&target, snapshot + 0x28 + slot * 4, 4)
         guard rc == 0, buf.count >= 4 else { return (nil, rc) }
@@ -239,6 +247,78 @@ final class CheatController: ObservableObject {
         _ = writeSnapAttrRC(&target, snapshot, slot, value)
     }
 
+    private func readFactorRC(_ target: inout pa_target_t, _ attrSet: UInt64, _ index: UInt64) -> (Float?, Int32) {
+        let (buf, rc) = modReadBulk(&target, attrSet + factorArrayOffset + index * 4, 4)
+        guard rc == 0, buf.count >= 4 else { return (nil, rc) }
+        let v = readFloatLE(buf, 0)
+        return (v.isFinite ? v : nil, rc)
+    }
+
+    private func readFactor(_ target: inout pa_target_t, _ attrSet: UInt64, _ index: UInt64) -> Float? {
+        readFactorRC(&target, attrSet, index).0
+    }
+
+    @discardableResult
+    private func writeFactorRC(_ target: inout pa_target_t, _ attrSet: UInt64, _ index: UInt64, _ value: Float) -> Int32 {
+        var v = value
+        return pr_write_buf(&target, attrSet + factorArrayOffset + index * 4, &v, 4)
+    }
+
+    private func captureAttackFactorBase(_ target: inout pa_target_t, attrSet: UInt64) -> (Bool, String) {
+        var values: [Float] = []
+        var detail = ""
+        for idx in attackFactorIndices {
+            let (v, rc) = readFactorRC(&target, attrSet, idx)
+            guard rc == 0, let v else {
+                gBaseAttackFactors = []
+                gBaseAttackFactorAttrSet = 0
+                return (false, detail + "F\(idx)=GAGAL rc=\(rc); ")
+            }
+            values.append(v)
+            detail += "F\(idx)=\(fmt(v)) "
+        }
+        gBaseAttackFactors = values
+        gBaseAttackFactorAttrSet = attrSet
+        return (true, detail)
+    }
+
+    private func writeScaledAttackFactors(_ target: inout pa_target_t, attrSet: UInt64, multiplier: Int) -> (Bool, String) {
+        guard gBaseAttackFactors.count == attackFactorIndices.count, gBaseAttackFactorAttrSet == attrSet else {
+            return (false, "base factor belum ada / attrSet berubah")
+        }
+        var ok = true
+        var detail = ""
+        for (i, idx) in attackFactorIndices.enumerated() {
+            let base = gBaseAttackFactors[i]
+            let targetVal = base * Float(multiplier)
+            let rc = writeFactorRC(&target, attrSet, idx, targetVal)
+            let (back, rcBack) = readFactorRC(&target, attrSet, idx)
+            let tol = max(0.01, abs(targetVal) * 0.005)
+            let good = rc == 0 && rcBack == 0 && back != nil && abs((back ?? 0) - targetVal) <= tol
+            if !good { ok = false }
+            detail += "F\(idx) \(fmt(base))x\(multiplier)=\(fmt(targetVal)) rc=\(rc) back=\(fmt(back)); "
+        }
+        return (ok, detail)
+    }
+
+    private func restoreAttackFactors(_ target: inout pa_target_t, attrSet: UInt64) -> (Bool, String) {
+        guard gBaseAttackFactors.count == attackFactorIndices.count else {
+            return (false, "base factor tidak tersimpan")
+        }
+        var ok = true
+        var detail = ""
+        for (i, idx) in attackFactorIndices.enumerated() {
+            let base = gBaseAttackFactors[i]
+            let rc = writeFactorRC(&target, attrSet, idx, base)
+            let (back, rcBack) = readFactorRC(&target, attrSet, idx)
+            let tol = max(0.01, abs(base) * 0.005)
+            let good = rc == 0 && rcBack == 0 && back != nil && abs((back ?? 0) - base) <= tol
+            if !good { ok = false }
+            detail += "F\(idx)->\(fmt(base)) rc=\(rc) back=\(fmt(back)); "
+        }
+        return (ok, detail)
+    }
+
     private func logApplyErrorOnce(_ text: String) {
         guard text != lastApplyError else { return }
         lastApplyError = text
@@ -256,6 +336,7 @@ final class CheatController: ObservableObject {
     }
 
     private func captureDamageBase(_ target: inout pa_target_t, attrSet: UInt64, snapshot: UInt64) {
+        _ = captureAttackFactorBase(&target, attrSet: attrSet)
         guard let atk = readAttr(&target, attrSet, slotAttack), atk > 0 else {
             gBaseAttack = 0
             gBaseSnapshotAttack = 0
@@ -264,7 +345,7 @@ final class CheatController: ObservableObject {
         }
         gBaseAttack = atk
         let tol = max(1.0, atk * 0.05)
-        if snapshot != 0, let snapAtk = readSnapAttr(&target, snapshot, slotAttack) {
+        if snapshot != 0, let snapAtk = readSnapAttr(&target, snapshot, 1) {
             let matchesBase = abs(snapAtk - atk) <= tol
             let scaled = atk * Float(gDamageMultiplier)
             let matchesScaled = abs(snapAtk - scaled) <= max(1.0, atk * 0.10)
@@ -332,7 +413,7 @@ final class CheatController: ObservableObject {
             attrSet = lastAttrSet
         } else {
             let now = DispatchTime.now().uptimeNanoseconds
-            let allowScan = lastAttrScanNs == 0 || now &- lastAttrScanNs >= 400_000_000
+            let allowScan = lastAttrScanNs == 0 || now &- lastAttrScanNs >= 100_000_000
             let attr = resolveAttrSetInfo(&target, pawn: pawn, allowScan: allowScan)
             attrSet = attr.0
             attrDetail = attr.1
@@ -346,7 +427,7 @@ final class CheatController: ObservableObject {
         lastApplyError = ""
 
         // Transisi loading/endhunt bisa bikin pointer pawn/attrSet baru masih
-        // setengah jadi. Tunggu 1 tick (150ms) konfirmasi pointer yang sama
+        // setengah jadi. Tunggu 1 tick (50ms) konfirmasi pointer yang sama
         // sebelum capture base & menulis cheat, biar tidak menulis ke objek salah.
         if lastPawn != 0, (pawn != lastPawn || attrSet != lastAttrSet) {
             if pendingPawn != pawn || pendingAttrSet != attrSet {
@@ -396,7 +477,16 @@ final class CheatController: ObservableObject {
         }
 
         if damage2xEnabled, gBaseAttack > 0 {
-            // Mode normal ab4b9fe: cukup attrSet Attack[1]; snapshot tidak disentuh.
+            // Combat damage baca factor array snapshot (disalin dari attrSet+0x3F0),
+            // jadi scale factor basis/bonus 1..5 plus Attack[1] buat tampilan profil.
+            if gBaseAttackFactors.count != attackFactorIndices.count || gBaseAttackFactorAttrSet != attrSet {
+                let cap = captureAttackFactorBase(&target, attrSet: attrSet)
+                if !cap.0 { writeFailed = true }
+            }
+            if gBaseAttackFactors.count == attackFactorIndices.count {
+                let scaledFactors = writeScaledAttackFactors(&target, attrSet: attrSet, multiplier: gDamageMultiplier)
+                if !scaledFactors.0 { writeFailed = true }
+            }
             let scaledAttack = gBaseAttack * Float(gDamageMultiplier)
             if writeAttrRC(&target, attrSet, slotAttack, scaledAttack) != 0 { writeFailed = true }
         }
@@ -474,8 +564,8 @@ final class CheatController: ObservableObject {
             }
         }
         // Fallback setelah loading: scan pointer fields di pawn buat cari
-        // attrSet baru (langsung atau lewat komponen +0xD8). Throttle 400ms
-        // supaya timer 150ms tidak scan terus saat game transisi.
+        // attrSet baru (langsung atau lewat komponen +0xD8). Throttle 100ms
+        // supaya timer 50ms tidak scan terus saat game transisi.
         if allowScan {
             lastAttrScanNs = DispatchTime.now().uptimeNanoseconds
             let scanned = scanPawnForAttrSet(&target, pawn: pawn)
@@ -535,8 +625,8 @@ final class CheatController: ObservableObject {
         let (comp, rc1) = modRead64(&target, pawn + 0x5F8)
         var detail = "pawn+0x5F8=\(hex(comp)) rc=\(rc1)"
         if rc1 == 0, isPtr(comp) {
-            let (snap, rc2) = modRead64(&target, comp + 0x410)
-            detail += " -> comp+0x410=\(hex(snap)) rc=\(rc2)"
+            let (snap, rc2) = modRead64(&target, comp + 0x400)
+            detail += " -> comp+0x400=\(hex(snap)) rc=\(rc2)"
             if rc2 == 0, isPtr(snap) { return (snap, detail) }
         }
         return (0, detail)
@@ -699,7 +789,7 @@ final class CheatController: ObservableObject {
             lastPawn = pawn
             lastAttrSet = attrSet
             let ok = rcFlag == 0 && flagBack == 1 && rcInv == 0 && rcIs == 0 && (backInv ?? 0) > 0 && (backIs ?? 0) > 0 && rcMax == 0 && rcHealth == 0 && (backMax ?? 0) > cheatMaxHealth * 0.9 && (backHealth ?? 0) > cheatMaxHealth * 0.9
-            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Invincible ON (Pawn+0x260=1, Invincible[215]/IsInvincible[533]=1, MaxHealth[3]/Health[241]=9999999 tiap 150ms)")
+            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Invincible ON (Pawn+0x260=1, Invincible[215]/IsInvincible[533]=1, MaxHealth[3]/Health[241]=9999999 tiap 50ms)")
         } else {
             if let o = invincibleAttrOriginal {
                 writeAttr(&target, attrSet, slotInvincible, o)
@@ -782,7 +872,7 @@ final class CheatController: ObservableObject {
             lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Stamina MAX ON (Stamina[322]=StaminaMax[240]=9999)")
         } else {
             unlimitedStaminaEnabled = false
-            lines.append("step5 timer 150ms dihentikan; Stamina kembali dikelola game")
+            lines.append("step5 timer 50ms dihentikan; Stamina kembali dikelola game")
             lines.append("RESULT: BERHASIL - Stamina MAX OFF")
         }
         setStatus(lines.joined(separator: "\n"))
@@ -835,25 +925,37 @@ final class CheatController: ObservableObject {
                 return
             }
         }
+        if gBaseAttackFactors.count != attackFactorIndices.count || gBaseAttackFactorAttrSet != attrSet {
+            let cap = captureAttackFactorBase(&target, attrSet: attrSet)
+            lines.append("step4c capture factor array baru: \(cap.0 ? "OK" : "GAGAL") \(cap.1)")
+            if !cap.0 {
+                lines.append("RESULT: GAGAL - factor array Attack[1..5] tidak terbaca")
+                setStatus(lines.joined(separator: "\n"))
+                return
+            }
+        }
+        let factorWrite = writeScaledAttackFactors(&target, attrSet: attrSet, multiplier: newMultiplier)
+        lines.append("step5 tulis factor array \(factorWrite.1)")
 
         let targetAttack = gBaseAttack * Float(newMultiplier)
         let rcAttr = writeAttrRC(&target, attrSet, slotAttack, targetAttack)
         let backAttr = readAttr(&target, attrSet, slotAttack)
-        lines.append("step5 tulis attrSet Attack[1]=\(fmt(gBaseAttack)) x \(newMultiplier) = \(fmt(targetAttack)) rc=\(rcAttr) readback=\(fmt(backAttr))")
+        lines.append("step6 tulis attrSet Attack[1]=\(fmt(gBaseAttack)) x \(newMultiplier) = \(fmt(targetAttack)) rc=\(rcAttr) readback=\(fmt(backAttr))")
 
         lastPawn = pawn
-        if rcAttr == 0 {
+        if rcAttr == 0 && factorWrite.0 {
             lastAttrSet = attrSet
         } else {
             lastAttrSet = 0
             pendingPawn = 0
             pendingAttrSet = 0
-            lines.append("step5b write gagal; timer akan reacquire pawn/attrSet")
+            lines.append("step6b write gagal; timer akan reacquire pawn/attrSet")
         }
         let tol = max(1.0, targetAttack * 0.05)
-        let ok = rcAttr == 0 && backAttr != nil && abs((backAttr ?? 0) - targetAttack) <= tol
-        lines.append("step6 timer 150ms reassert attrSet Attack[1]=base x \(newMultiplier)")
-        lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(newMultiplier) ON (Attack[1] \(fmt(gBaseAttack)) -> \(fmt(targetAttack)))")
+        let attrOk = rcAttr == 0 && backAttr != nil && abs((backAttr ?? 0) - targetAttack) <= tol
+        let ok = attrOk && factorWrite.0
+        lines.append("step7 timer 50ms reassert factor array + attrSet Attack[1]=base x \(newMultiplier)")
+        lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(newMultiplier) ON (Attack[1] \(fmt(gBaseAttack)) -> \(fmt(targetAttack)), factor combat ikut discale)")
         setStatus(lines.joined(separator: "\n"))
     }
 
@@ -898,16 +1000,32 @@ final class CheatController: ObservableObject {
         lines.append("step4 snapshot \(snapInfo.1)")
 
         let atk = readAttr(&target, attrSet, slotAttack)
-        let snapAtk = snapshot != 0 ? readSnapAttr(&target, snapshot, slotAttack) : nil
-        let dmgPct = readAttr(&target, attrSet, slotDamagePct)
-        let snapDmgPct = snapshot != 0 ? readSnapAttr(&target, snapshot, slotDamagePct) : nil
-        let physPct = readAttr(&target, attrSet, slotPhysDamagePct)
-        let snapPhysPct = snapshot != 0 ? readSnapAttr(&target, snapshot, slotPhysDamagePct) : nil
-        lines.append("step5 baca Attack[1] attrSet=\(fmt(atk)) snapshot=\(fmt(snapAtk)); DamagePercentage[16] attrSet=\(fmt(dmgPct)) snapshot=\(fmt(snapDmgPct)); PhysicalDamagePercentage[13] attrSet=\(fmt(physPct)) snapshot=\(fmt(snapPhysPct))")
+        let snapAtk = snapshot != 0 ? readSnapAttr(&target, snapshot, 1) : nil
+        var factorDetail = ""
+        for idx in attackFactorIndices {
+            factorDetail += "F\(idx)=\(fmt(readFactor(&target, attrSet, idx))) "
+        }
+        var snapFactorDetail = ""
+        if snapshot != 0 {
+            for idx in attackFactorIndices {
+                snapFactorDetail += "SF\(idx)=\(fmt(readSnapAttr(&target, snapshot, idx))) "
+            }
+            snapFactorDetail += "SF40=\(fmt(readSnapAttr(&target, snapshot, 40))) SF41=\(fmt(readSnapAttr(&target, snapshot, 41))) SF42=\(fmt(readSnapAttr(&target, snapshot, 42))) SF43=\(fmt(readSnapAttr(&target, snapshot, 43)))"
+        } else {
+            snapFactorDetail = "snapshot belum ada"
+        }
+        lines.append("step5 baca Attack[1] attrSet=\(fmt(atk)) snapshotF1=\(fmt(snapAtk)); factorAttrSet: \(factorDetail); factorSnapshot: \(snapFactorDetail)")
 
         if turningOn {
             guard let atk, atk > 0 else {
                 lines.append("RESULT: GAGAL - Attack[1] tidak terbaca / <= 0")
+                setStatus(lines.joined(separator: "\n"))
+                return
+            }
+            let cap = captureAttackFactorBase(&target, attrSet: attrSet)
+            lines.append("step6 capture factor array basis/bonus: \(cap.0 ? "OK" : "GAGAL") \(cap.1)")
+            guard cap.0 else {
+                lines.append("RESULT: GAGAL - factor array attrSet+0x3F0 tidak terbaca")
                 setStatus(lines.joined(separator: "\n"))
                 return
             }
@@ -918,32 +1036,35 @@ final class CheatController: ObservableObject {
             let snapMatchesScaled = snapAtk != nil && abs((snapAtk ?? 0) - scaledAtk) <= max(1.0, atk * 0.10)
             gSnapshotAttackValid = snapshot != 0 && (snapMatchesBase || snapMatchesScaled)
 
+            let factorWrite = writeScaledAttackFactors(&target, attrSet: attrSet, multiplier: multiplier)
+            lines.append("step7 tulis factor array basis/bonus x\(multiplier): \(factorWrite.0 ? "OK" : "GAGAL") \(factorWrite.1)")
+
             let rcAttr = writeAttrRC(&target, attrSet, slotAttack, scaledAtk)
             let backAttr = readAttr(&target, attrSet, slotAttack)
-            lines.append("step6 tulis attrSet Attack[1]=\(fmt(atk)) x \(multiplier) = \(fmt(scaledAtk)) rc=\(rcAttr) readback=\(fmt(backAttr))")
+            lines.append("step8 tulis attrSet Attack[1]=\(fmt(atk)) x \(multiplier) = \(fmt(scaledAtk)) rc=\(rcAttr) readback=\(fmt(backAttr))")
 
-            lines.append("step7 snapshot Attack[1]=\(fmt(snapAtk)) (tidak ditulis; mode aman ab4b9fe cukup attrSet)")
             damage2xEnabled = true
             lastPawn = pawn
             lastAttrSet = attrSet
             let tol = max(1.0, scaledAtk * 0.05)
             let attrOk = rcAttr == 0 && backAttr != nil && abs((backAttr ?? 0) - scaledAtk) <= tol
-            let ok = attrOk
-            lines.append("step8 timer 150ms akan reassert attrSet Attack[1]=base x \(multiplier) saja")
-            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(multiplier) ON (Attack[1] \(fmt(atk)) -> \(fmt(scaledAtk)))")
+            let ok = attrOk && factorWrite.0
+            lines.append("step9 timer 50ms akan reassert factor array basis/bonus + attrSet Attack[1]=base x \(multiplier)")
+            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(multiplier) ON (factor combat + Attack[1] \(fmt(atk)) -> \(fmt(scaledAtk)))")
         } else {
             let baseAtk = gBaseAttack > 0 ? gBaseAttack : (atk ?? 0)
-            let baseSnap = gBaseSnapshotAttack > 0 ? gBaseSnapshotAttack : baseAtk
+            let factorRestore = restoreAttackFactors(&target, attrSet: attrSet)
+            lines.append("step6 restore factor array basis/bonus: \(factorRestore.0 ? "OK" : "GAGAL") \(factorRestore.1)")
             let rcAttr = writeAttrRC(&target, attrSet, slotAttack, baseAtk)
             let backAttr = readAttr(&target, attrSet, slotAttack)
-            lines.append("step6 restore attrSet Attack[1]=\(fmt(baseAtk)) rc=\(rcAttr) readback=\(fmt(backAttr))")
+            lines.append("step7 restore attrSet Attack[1]=\(fmt(baseAtk)) rc=\(rcAttr) readback=\(fmt(backAttr))")
 
-            lines.append("step7 snapshot tidak disentuh; restore attrSet saja")
             damage2xEnabled = false
             gSnapshotAttackValid = false
-            _ = baseSnap
-            let ok = rcAttr == 0
-            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(multiplier) OFF")
+            gBaseAttackFactors = []
+            gBaseAttackFactorAttrSet = 0
+            let ok = rcAttr == 0 && factorRestore.0
+            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(multiplier) OFF (factor array + Attack[1] dipulihkan)")
         }
         setStatus(lines.joined(separator: "\n"))
     }
