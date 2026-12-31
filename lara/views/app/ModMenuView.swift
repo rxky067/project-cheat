@@ -103,12 +103,16 @@ struct ModMenuView: View {
                 }
 
                 Toggle(isOn: Binding(
-                    get: { store.enabled.contains(Self.invincibleId) },
-                    set: { setInvincible($0) }
+                    get: { cheat.invincibleOn },
+                    set: { newValue in
+                        if newValue != cheat.invincibleOn {
+                            cheat.directToggle(1, pid: pid, expectedProc: expectedProc)
+                        }
+                    }
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Invincible (Pawn+0x260 = 1)")
-                        Text("Data write via pointer chain GWorld → Pawn. Bukan patch kode.")
+                        Text("Data write via CheatController; flag di-reassert tiap 150ms.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
