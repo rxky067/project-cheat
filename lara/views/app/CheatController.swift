@@ -49,6 +49,9 @@ final class CheatController: ObservableObject {
     private var gBaseAttack: Float = 0
     private var gBaseSnapshotAttack: Float = 0
     private var gSnapshotAttackValid = false
+    private var lastPawn: UInt64 = 0
+    private var lastAttrSet: UInt64 = 0
+    private var lastApplyError: String = ""
 
     private let gameImageName = "MHMobile-IOS-Shipping"
 
@@ -178,15 +181,79 @@ final class CheatController: ObservableObject {
         _ = writeSnapAttrRC(&target, snapshot, slot, value)
     }
 
+    private func logApplyErrorOnce(_ text: String) {
+        guard text != lastApplyError else { return }
+        lastApplyError = text
+        setStatus("[Cheat] \(text)")
+    }
+
+    private func captureInvincibleOriginals(_ target: inout pa_target_t, pawn: UInt64, attrSet: UInt64) {
+        var flag: UInt8 = 0
+        _ = pr_read_buf(&target, pawn + 0x260, &flag, 1)
+        invincibleOriginal = flag
+        invincibleAttrOriginal = readAttr(&target, attrSet, slotInvincible)
+        isInvincibleAttrOriginal = readAttr(&target, attrSet, slotIsInvincible)
+        maxHealthOriginal = readAttr(&target, attrSet, slotMaxHealth)
+        healthOriginal = readAttr(&target, attrSet, slotHealth)
+    }
+
+    private func captureDamageBase(_ target: inout pa_target_t, attrSet: UInt64, snapshot: UInt64) {
+        guard let atk = readAttr(&target, attrSet, slotAttack), atk > 0 else {
+            gBaseAttack = 0
+            gBaseSnapshotAttack = 0
+            gSnapshotAttackValid = false
+            return
+        }
+        gBaseAttack = atk
+        let tol = max(1.0, atk * 0.05)
+        if snapshot != 0, let snapAtk = readSnapAttr(&target, snapshot, slotAttack) {
+            let matchesBase = abs(snapAtk - atk) <= tol
+            let matchesDoubled = abs(snapAtk - atk * 2.0) <= max(1.0, atk * 0.10)
+            gBaseSnapshotAttack = matchesBase ? snapAtk : atk
+            gSnapshotAttackValid = matchesBase || matchesDoubled
+        } else {
+            gBaseSnapshotAttack = atk
+            gSnapshotAttackValid = false
+        }
+    }
+
     private func applyActiveCheats() {
         guard hasActiveCheat else { return }
         guard let attached = attachGame() else { return }
         var target = attached.0
         let base = attached.1
         let resolved = modResolvePawn(&target, base: base)
-        guard let pawn = resolved.pawn else { return }
+        guard let pawn = resolved.pawn else {
+            logApplyErrorOnce("pawn belum ketemu saat reapply: \(resolved.error ?? "unknown")")
+            return
+        }
         let attrSet = resolveAttrSet(&target, pawn: pawn)
-        guard attrSet != 0 else { return }
+        guard attrSet != 0 else {
+            logApplyErrorOnce("attrSet belum ketemu saat reapply pawn=\(hex(pawn))")
+            return
+        }
+        lastApplyError = ""
+
+        // Loading screen / pindah map bisa membuat pawn & attrSet baru.
+        // Reacquire base value dari pawn baru sebelum menulis cheat lagi.
+        let pawnChanged = (lastPawn != 0 && (lastPawn != pawn || lastAttrSet != attrSet))
+        if pawnChanged {
+            let oldPawn = lastPawn
+            let oldAttrSet = lastAttrSet
+            lastPawn = pawn
+            lastAttrSet = attrSet
+            if invincibleFlagOn {
+                captureInvincibleOriginals(&target, pawn: pawn, attrSet: attrSet)
+            }
+            if damage2xEnabled {
+                let snapshot = resolveSnapshot(&target, pawn: pawn)
+                captureDamageBase(&target, attrSet: attrSet, snapshot: snapshot)
+            }
+            setStatus("[Cheat] reacquire setelah loading: pawn \(hex(oldPawn)) -> \(hex(pawn)), attrSet \(hex(oldAttrSet)) -> \(hex(attrSet)); cheat diaktifkan ulang")
+        } else if lastPawn == 0 {
+            lastPawn = pawn
+            lastAttrSet = attrSet
+        }
 
         if invincibleFlagOn {
             var one: UInt8 = 1
@@ -204,11 +271,17 @@ final class CheatController: ObservableObject {
 
         if damage2xEnabled, gBaseAttack > 0 {
             writeAttr(&target, attrSet, slotAttack, gBaseAttack * 2.0)
-            if gSnapshotAttackValid {
-                let snapshot = resolveSnapshot(&target, pawn: pawn)
-                if snapshot != 0 {
+            let snapshot = resolveSnapshot(&target, pawn: pawn)
+            if snapshot != 0 {
+                let tol = max(1.0, gBaseAttack * 0.05)
+                if let snapAtk = readSnapAttr(&target, snapshot, slotAttack),
+                   abs(snapAtk - gBaseAttack) <= tol || abs(snapAtk - gBaseAttack * 2.0) <= max(1.0, gBaseAttack * 0.10) {
+                    if abs(snapAtk - gBaseAttack) <= tol { gBaseSnapshotAttack = snapAtk }
+                    gSnapshotAttackValid = true
                     let baseSnap = gBaseSnapshotAttack > 0 ? gBaseSnapshotAttack : gBaseAttack
                     writeSnapAttr(&target, snapshot, slotAttack, baseSnap * 2.0)
+                } else {
+                    gSnapshotAttackValid = false
                 }
             }
         }
@@ -397,6 +470,8 @@ final class CheatController: ObservableObject {
             maxHealthOriginal = maxH
             healthOriginal = curH
             invincibleFlagOn = true
+            lastPawn = pawn
+            lastAttrSet = attrSet
             let ok = rcFlag == 0 && flagBack == 1 && rcInv == 0 && rcIs == 0 && (backInv ?? 0) > 0 && (backIs ?? 0) > 0 && rcMax == 0 && rcHealth == 0 && (backMax ?? 0) > cheatMaxHealth * 0.9 && (backHealth ?? 0) > cheatMaxHealth * 0.9 && snapOk
             lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Invincible ON (Pawn+0x260=1, Invincible[215]/IsInvincible[533]=1, MaxHealth[3]/Health[241]=999999)")
         } else {
@@ -477,6 +552,8 @@ final class CheatController: ObservableObject {
             lines.append("step5 tulis StaminaMax[240]=9999 rc=\(rcMax) readback=\(fmt(backMax))")
             lines.append("step6 tulis Stamina[322]=9999 rc=\(rcSta) readback=\(fmt(backSta))")
             unlimitedStaminaEnabled = true
+            lastPawn = pawn
+            lastAttrSet = attrSet
             let ok = rcMax == 0 && rcSta == 0 && (backMax ?? 0) > 9000 && (backSta ?? 0) > 9000
             lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Stamina MAX ON (Stamina[322]=StaminaMax[240]=9999)")
         } else {
@@ -561,6 +638,8 @@ final class CheatController: ObservableObject {
             }
 
             damage2xEnabled = true
+            lastPawn = pawn
+            lastAttrSet = attrSet
             let attrOk = rcAttr == 0 && (backAttr ?? 0) > atk * 1.5
             let ok = attrOk && snapOk
             lines.append("step8 timer 100ms akan reassert attrSet Attack[1] + snapshot Attack[1]")

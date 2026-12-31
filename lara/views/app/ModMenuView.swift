@@ -542,7 +542,7 @@ struct ModMenuView: View {
 
             func hx(_ v: UInt64) -> String { "0x" + String(v, radix: 16) }
             var lines: [String] = []
-            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=63")
+            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=64")
 
             let gworldAddr = base + 0xCE4F450
             let (gworld, rcGW) = modRead64(&target, gworldAddr)
@@ -1094,12 +1094,22 @@ func modResolvePawn(_ target: inout pa_target_t, base: UInt64)
     let (controller, rcCtrl) = modRead64(&target, lp0 + 0x30)
     guard rcCtrl == 0, controller != 0 else { return (0, nil, "Controller rc=\(rcCtrl)") }
     let (pawn, rcPawn) = modRead64(&target, controller + 0x3E8)
-    guard rcPawn == 0, pawn != 0 else { return (controller, nil, "Pawn rc=\(rcPawn)") }
-    let (back, rcBack) = modRead64(&target, pawn + 0x3D8)
-    guard rcBack == 0, back == controller else {
-        return (controller, nil, "back-pointer mismatch rc=\(rcBack)")
+    if rcPawn == 0, pawn != 0 {
+        let (back, rcBack) = modRead64(&target, pawn + 0x3D8)
+        if rcBack == 0, back == controller { return (controller, pawn, nil) }
+        // Saat transisi/loading, back-pointer kadang belum sinkron. Cek vtable pawn.
+        let (vt, rcVt) = modRead64(&target, pawn)
+        if rcVt == 0, vt == base + 0xC596130 { return (controller, pawn, nil) }
     }
-    return (controller, pawn, nil)
+    // Fallback: weak pawn di controller+0x3F0 (dipakai beberapa pawn saat map baru).
+    let (weak, rcWeak) = modRead64(&target, controller + 0x3F0)
+    if rcWeak == 0, weak != 0 {
+        let (back2, rcBack2) = modRead64(&target, weak + 0x3D8)
+        if rcBack2 == 0, back2 == controller { return (controller, weak, nil) }
+        let (vt2, rcVt2) = modRead64(&target, weak)
+        if rcVt2 == 0, vt2 == base + 0xC596130 { return (controller, weak, nil) }
+    }
+    return (controller, nil, "Pawn rc=\(rcPawn) back mismatch")
 }
 
 func modRead64(_ target: inout pa_target_t, _ addr: UInt64) -> (UInt64, Int32) {
