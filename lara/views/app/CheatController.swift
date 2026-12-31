@@ -376,8 +376,9 @@ final class CheatController: ObservableObject {
             }
         }
         if let first = candidates.first {
-            detail += " | fallback \(first.1)=\(hex(first.0)) (belum ada nilai > 0)"
-            return (first.0, detail)
+            detail += " | kandidat \(first.1)=\(hex(first.0)) belum punya nilai > 0 (tunggu retry)"
+        } else {
+            detail += " | tidak ada kandidat attrSet"
         }
         return (0, detail)
     }

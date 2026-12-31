@@ -542,19 +542,34 @@ struct ModMenuView: View {
 
             func hx(_ v: UInt64) -> String { "0x" + String(v, radix: 16) }
             var lines: [String] = []
-            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=71")
+            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=72")
 
             let gworldAddr = base + 0xCE4F450
-            let (gworld, rcGW) = modRead64(&target, gworldAddr)
-            lines.append("GWorld @+CE4F450 (\(hx(gworldAddr))) = \(hx(gworld)) rc=\(rcGW)")
-            guard rcGW == 0, gworld != 0 else {
+            let (gworldRaw, rcGW) = modRead64(&target, gworldAddr)
+            lines.append("GWorld @+CE4F450 (\(hx(gworldAddr))) raw=\(hx(gworldRaw)) rc=\(rcGW)")
+            guard rcGW == 0, gworldRaw != 0 else {
                 self.finish(lines.joined(separator: "\n"))
                 return
             }
-
-            let (gi, rcGI) = modRead64(&target, gworld + 0x1F8)
-            lines.append("GameInstance @GWorld+1F8 = \(hx(gi)) rc=\(rcGI)")
-            guard rcGI == 0, gi != 0 else {
+            var gworld: UInt64 = 0
+            var gi: UInt64 = 0
+            var rcGI: Int32 = -1
+            for gw in modGWorldCandidates(gworldRaw) {
+                let (candGi, candRc) = modRead64(&target, gw + 0x1F8)
+                if candRc == 0, candGi != 0 {
+                    gworld = gw
+                    gi = candGi
+                    rcGI = candRc
+                    break
+                }
+            }
+            if gworld != 0 {
+                modRememberGWorld(gworldRaw, gworld)
+                lines.append("GWorld resolved=\(hx(gworld)) GameInstance @+1F8=\(hx(gi)) rc=\(rcGI)")
+            } else {
+                lines.append("GWorld resolved=0 (semua kandidat high-bit gagal)")
+            }
+            guard gworld != 0, rcGI == 0, gi != 0 else {
                 self.finish(lines.joined(separator: "\n"))
                 return
             }
@@ -1078,21 +1093,46 @@ struct ModMenuView: View {
     }
 }
 
+private let gWorldResolveLock = NSLock()
+private var gWorldCacheRaw: UInt64 = 0
+private var gWorldCachePtr: UInt64 = 0
+
+// GWorld kadang balik tanpa bit tinggi heap (mis. 0x17b9b8020 -> 0x717b9b8020)
+// setelah loading/match. Coba kandidat raw dulu, lalu brute-force bit 36..39.
+func modGWorldCandidates(_ raw: UInt64) -> [UInt64] {
+    guard raw != 0 else { return [] }
+    var worlds: [UInt64] = []
+    gWorldResolveLock.lock()
+    if gWorldCacheRaw == raw, gWorldCachePtr != 0 { worlds.append(gWorldCachePtr) }
+    gWorldResolveLock.unlock()
+    if !worlds.contains(raw) { worlds.append(raw) }
+    // Kalau raw cuma 36-bit, high bits di atas bit 35 hilang. Coba 16 nilai
+    // nibble bit 36..39 (0x0..0xF) sambil mempertahankan low 36-bit.
+    if raw < (UInt64(1) << 36) {
+        let low = raw & 0xFFFFFFFFF
+        for hi in 0..<16 {
+            let cand = low | (UInt64(hi) << 36)
+            if !worlds.contains(cand) { worlds.append(cand) }
+        }
+    }
+    return worlds
+}
+
+func modRememberGWorld(_ raw: UInt64, _ resolved: UInt64) {
+    guard raw != 0, resolved != 0 else { return }
+    gWorldResolveLock.lock()
+    gWorldCacheRaw = raw
+    gWorldCachePtr = resolved
+    gWorldResolveLock.unlock()
+}
+
 func modResolvePawn(_ target: inout pa_target_t, base: UInt64)
     -> (controller: UInt64, pawn: UInt64?, error: String?) {
     let (gworldRaw, rcGW) = modRead64(&target, base + 0xCE4F450)
     guard rcGW == 0, gworldRaw != 0 else { return (0, nil, "GWorld rc=\(rcGW)") }
 
-    // GWorld kadang balik tanpa bit tinggi heap (mis. 0x17b9b8020 -> 0x717b9b8020)
-    // setelah loading/match. Coba kandidat normal dulu, lalu kandidat + high heap bits.
-    var worlds: [UInt64] = [gworldRaw]
-    let hiOr = gworldRaw | 0x7000000000
-    if hiOr != gworldRaw { worlds.append(hiOr) }
-    let hiAdd = gworldRaw + 0x7000000000
-    if hiAdd != gworldRaw && !worlds.contains(hiAdd) { worlds.append(hiAdd) }
-
     var lastError = "GWorld invalid"
-    for gw in worlds {
+    for gw in modGWorldCandidates(gworldRaw) {
         let (gi, rcGI) = modRead64(&target, gw + 0x1F8)
         if rcGI != 0 || gi == 0 {
             lastError = "GameInstance rc=\(rcGI) gw=\(String(gw, radix: 16))"
@@ -1117,18 +1157,30 @@ func modResolvePawn(_ target: inout pa_target_t, base: UInt64)
         let (pawn, rcPawn) = modRead64(&target, controller + 0x3E8)
         if rcPawn == 0, pawn != 0 {
             let (back, rcBack) = modRead64(&target, pawn + 0x3D8)
-            if rcBack == 0, back == controller { return (controller, pawn, nil) }
+            if rcBack == 0, back == controller {
+                modRememberGWorld(gworldRaw, gw)
+                return (controller, pawn, nil)
+            }
             let (vt, rcVt) = modRead64(&target, pawn)
-            if rcVt == 0, vt == base + 0xC596130 { return (controller, pawn, nil) }
+            if rcVt == 0, vt == base + 0xC596130 {
+                modRememberGWorld(gworldRaw, gw)
+                return (controller, pawn, nil)
+            }
         }
         let (weak, rcWeak) = modRead64(&target, controller + 0x3F0)
         if rcWeak == 0, weak != 0 {
             let (back2, rcBack2) = modRead64(&target, weak + 0x3D8)
-            if rcBack2 == 0, back2 == controller { return (controller, weak, nil) }
+            if rcBack2 == 0, back2 == controller {
+                modRememberGWorld(gworldRaw, gw)
+                return (controller, weak, nil)
+            }
             let (vt2, rcVt2) = modRead64(&target, weak)
-            if rcVt2 == 0, vt2 == base + 0xC596130 { return (controller, weak, nil) }
+            if rcVt2 == 0, vt2 == base + 0xC596130 {
+                modRememberGWorld(gworldRaw, gw)
+                return (controller, weak, nil)
+            }
         }
-        lastError = "Pawn rc=\(rcPawn) back mismatch"
+        lastError = "Pawn rc=\(rcPawn) back mismatch gw=\(String(gw, radix: 16))"
     }
     return (0, nil, lastError)
 }
