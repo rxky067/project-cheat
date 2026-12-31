@@ -643,6 +643,16 @@ struct ModMenuView: View {
                     "Character", "Health", "Stamina", "MaxHealth", "StaminaMax",
                     "RedHealth", "HealthRegeneration", "Invincible", "IsInvincible"
                 ]
+                let attrKeywords = [
+                    "damage", "attack", "crit", "weapon", "skill", "element", "power",
+                    "multiplier", "speed", "move", "penetrat", "break", "stun", "defense",
+                    "defence", "reduc", "bonus", "add", "rate", "cost", "energy", "renki"
+                ]
+                func isInterestingAttr(_ s: String) -> Bool {
+                    if wanted.contains(s) { return true }
+                    let low = s.lowercased()
+                    return attrKeywords.contains { low.contains($0) }
+                }
                 var foundNames: [String] = []
                 var seenNames = Set<String>()
                 var scannedEntries = 0
@@ -666,7 +676,7 @@ struct ModMenuView: View {
                         if !ok { continue }
                         let s = String(bytes: ascii, encoding: .utf8) ?? ""
                         scannedEntries += 1
-                        if wanted.contains(s) && !seenNames.contains(s) {
+                        if isInterestingAttr(s) && !seenNames.contains(s) {
                             seenNames.insert(s)
                             attrIndices[s] = idx
                             foundNames.append("\(s)=idx\(idx)@\(hx(chunkAddr + UInt64(eoff)))")
@@ -853,8 +863,7 @@ struct ModMenuView: View {
                 }
             }
             // Read attribute slots at [attrComp+0x1ed8 + slot*4] for each candidate.
-            let attrNames = ["Character", "Health", "Stamina", "MaxHealth", "StaminaMax",
-                             "RedHealth", "HealthRegeneration", "Invincible", "IsInvincible"]
+            let attrNames = attrIndices.keys.sorted()
             for (idx, cand) in attrCandidates.prefix(12).enumerated() {
                 let (abuf, arc) = modReadBulk(&target, cand + 0x1ED8, 0x2C8 * 4)
                 if arc == 0 && abuf.count >= 0x2C8 * 4 {
