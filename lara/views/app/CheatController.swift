@@ -30,7 +30,7 @@ final class CheatController: ObservableObject {
     private let slotHealth: UInt64 = 241
     private let slotStamina: UInt64 = 322
     private let slotIsInvincible: UInt64 = 533
-    private let cheatMaxHealth: Float = 999999
+    private let cheatMaxHealth: Float = 9_999_999
 
     private let queue = DispatchQueue(label: "com.roooot.lara.cheat")
     private var timer: DispatchSourceTimer?
@@ -256,14 +256,13 @@ final class CheatController: ObservableObject {
         }
 
         if invincibleFlagOn {
-            // Mode normal ab4b9fe: flags invincible + isi Health = MaxHealth tiap tick.
+            // Flags invincible + MaxHealth/Health besar biar satu hit damage raksasa tidak langsung mati.
             var one: UInt8 = 1
             _ = pr_write_buf(&target, pawn + 0x260, &one, 1)
             writeAttr(&target, attrSet, slotInvincible, 1)
             writeAttr(&target, attrSet, slotIsInvincible, 1)
-            if let maxH = readAttr(&target, attrSet, slotMaxHealth), maxH > 0 {
-                writeAttr(&target, attrSet, slotHealth, maxH)
-            }
+            writeAttr(&target, attrSet, slotMaxHealth, cheatMaxHealth)
+            writeAttr(&target, attrSet, slotHealth, cheatMaxHealth)
         }
 
         if unlimitedStaminaEnabled {
@@ -439,13 +438,13 @@ final class CheatController: ObservableObject {
             let backInv = readAttr(&target, attrSet, slotInvincible)
             let rcIs = writeAttrRC(&target, attrSet, slotIsInvincible, 1)
             let backIs = readAttr(&target, attrSet, slotIsInvincible)
-            let maxHNow = readAttr(&target, attrSet, slotMaxHealth) ?? maxH ?? 100
-            let refillH = maxHNow > 0 ? maxHNow : 100
-            let rcHealth = writeAttrRC(&target, attrSet, slotHealth, refillH)
+            let rcMax = writeAttrRC(&target, attrSet, slotMaxHealth, cheatMaxHealth)
+            let backMax = readAttr(&target, attrSet, slotMaxHealth)
+            let rcHealth = writeAttrRC(&target, attrSet, slotHealth, cheatMaxHealth)
             let backHealth = readAttr(&target, attrSet, slotHealth)
             lines.append("step6 tulis Pawn+0x260=1 rc=\(rcFlag) readback=\(flagBack)")
             lines.append("step7 tulis Invincible[215]=1 rc=\(rcInv) readback=\(fmt(backInv)); IsInvincible[533]=1 rc=\(rcIs) readback=\(fmt(backIs))")
-            lines.append("step8 isi Health[241]=\(fmt(refillH)) (samakan dengan MaxHealth[3]) rc=\(rcHealth) readback=\(fmt(backHealth))")
+            lines.append("step8 tulis MaxHealth[3]=\(fmt(cheatMaxHealth)) rc=\(rcMax) readback=\(fmt(backMax)); Health[241]=\(fmt(cheatMaxHealth)) rc=\(rcHealth) readback=\(fmt(backHealth))")
 
             invincibleOriginal = current
             invincibleAttrOriginal = invOld
@@ -455,8 +454,8 @@ final class CheatController: ObservableObject {
             invincibleFlagOn = true
             lastPawn = pawn
             lastAttrSet = attrSet
-            let ok = rcFlag == 0 && flagBack == 1 && rcInv == 0 && rcIs == 0 && (backInv ?? 0) > 0 && (backIs ?? 0) > 0 && rcHealth == 0 && (backHealth ?? 0) >= refillH * 0.9
-            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Invincible ON (Pawn+0x260=1, Invincible[215]/IsInvincible[533]=1, Health[241]=MaxHealth[3]=\(fmt(refillH)) tiap 150ms)")
+            let ok = rcFlag == 0 && flagBack == 1 && rcInv == 0 && rcIs == 0 && (backInv ?? 0) > 0 && (backIs ?? 0) > 0 && rcMax == 0 && rcHealth == 0 && (backMax ?? 0) > cheatMaxHealth * 0.9 && (backHealth ?? 0) > cheatMaxHealth * 0.9
+            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Invincible ON (Pawn+0x260=1, Invincible[215]/IsInvincible[533]=1, MaxHealth[3]/Health[241]=9999999 tiap 150ms)")
         } else {
             if let o = invincibleAttrOriginal {
                 writeAttr(&target, attrSet, slotInvincible, o)

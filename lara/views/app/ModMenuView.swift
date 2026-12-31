@@ -112,7 +112,7 @@ struct ModMenuView: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Invincible (Pawn+0x260 = 1)")
-                        Text("Pawn+260=1, Invincible[215]/IsInvincible[533]=1, Health[241]=MaxHealth[3] tiap 150ms.")
+                        Text("Pawn+260=1, Invincible[215]/IsInvincible[533]=1, MaxHealth[3]/Health[241]=9999999 tiap 150ms.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -542,7 +542,7 @@ struct ModMenuView: View {
 
             func hx(_ v: UInt64) -> String { "0x" + String(v, radix: 16) }
             var lines: [String] = []
-            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=66")
+            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=67")
 
             let gworldAddr = base + 0xCE4F450
             let (gworld, rcGW) = modRead64(&target, gworldAddr)
