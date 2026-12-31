@@ -25,6 +25,18 @@ final class CheatPanelController: ObservableObject {
     private var unlimitedStaminaEnabled = false
     private var damage2xEnabled = false
     private var teleportEnabled = false
+    private var gCurrentHealth: Float = 0
+    private var gMaxHealth: Float = 0
+    private var gHealthDelta: Float = 0
+
+    private func readFloatLE(_ buf: [UInt8], _ off: Int) -> Float {
+        guard buf.count >= off + 4 else { return 0 }
+        let bits = UInt32(buf[off])
+            | (UInt32(buf[off + 1]) << 8)
+            | (UInt32(buf[off + 2]) << 16)
+            | (UInt32(buf[off + 3]) << 24)
+        return Float(bitPattern: bits)
+    }
 
     private let gameImageName = "MHMobile-IOS-Shipping"
 
@@ -149,9 +161,47 @@ final class CheatPanelController: ObservableObject {
                     default: break
                     }
                 }
+                self.applyActiveCheats()
                 usleep(150_000)
             }
             laramgr.shared.logmsg("[CheatPanel] poll loop exited")
+        }
+    }
+
+    private func applyActiveCheats() {
+        guard unlimitedStaminaEnabled || damage2xEnabled else { return }
+        guard let attached = attachGame() else { return }
+        var target = attached.0
+        let base = attached.1
+        let resolved = modResolvePawn(&target, base: base)
+        guard let pawn = resolved.pawn else { return }
+        let (attrSet, rc) = modRead64(&target, pawn + 0xD8)
+        guard rc == 0, attrSet != 0 else { return }
+
+        if unlimitedStaminaEnabled {
+            let maxAddr = attrSet + 0x1ed8 + 7 * 4
+            let (buf, rcB) = modReadBulk(&target, maxAddr, 4)
+            if rcB == 0, buf.count >= 4 {
+                var maxV = readFloatLE(buf, 0)
+                _ = pr_write_buf(&target, attrSet + 0x1ed8 + 6 * 4, &maxV, 4)
+            }
+        }
+
+        if damage2xEnabled {
+            let hAddr = attrSet + 0x1ed8 + 1 * 4
+            let (buf, rcB) = modReadBulk(&target, hAddr, 4)
+            if rcB == 0, buf.count >= 4 {
+                let h = readFloatLE(buf, 0)
+                if gCurrentHealth > 0 && h < gCurrentHealth {
+                    let delta = gCurrentHealth - h
+                    var newH = h - delta
+                    if newH < 0 { newH = 0 }
+                    _ = pr_write_buf(&target, hAddr, &newH, 4)
+                    gCurrentHealth = newH
+                } else {
+                    gCurrentHealth = h
+                }
+            }
         }
     }
 
@@ -272,7 +322,7 @@ final class CheatPanelController: ObservableObject {
             setStatus("Gagal baca stamina rc=\(rcBulk)")
             return
         }
-        let currentStamina = Float(bitPattern: rd32(staminaBuf, 0))
+        let currentStamina = readFloatLE(staminaBuf, 0)
 
         // Read MaxStamina at attrSet + 0x1ed8 + 7*4
         let maxStaminaOffset = 0x1ed8 + 7 * 4
@@ -282,16 +332,18 @@ final class CheatPanelController: ObservableObject {
             setStatus("Gagal baca MaxStamina rc=\(rcMaxBulk)")
             return
         }
-        let maxStamina = Float(bitPattern: rd32(maxStaminaBuf, 0))
+        let maxStamina = readFloatLE(maxStaminaBuf, 0)
 
         // Toggle state
         if !unlimitedStaminaEnabled {
             unlimitedStaminaEnabled = true
             // Write Stamina = MaxStamina every poll cycle will be handled in the loop
             setStatus("Unlimited Stamina: ENABLED\nStamina=\(String(format: "%.2f", currentStamina))\nMaxStamina=\(String(format: "%.2f", maxStamina))")
+            "Stamina: ON".withCString { _ = cy_cheatpanel_set_button_title(rawProc, 4, $0) }
         } else {
             unlimitedStaminaEnabled = false
             setStatus("Unlimited Stamina: DISABLED")
+            "Stamina: MAX".withCString { _ = cy_cheatpanel_set_button_title(rawProc, 4, $0) }
         }
     }
 
@@ -320,7 +372,7 @@ final class CheatPanelController: ObservableObject {
             setStatus("Gagal baca Health za damage rc=\(rcHealth)")
             return
         }
-        let currentHealth = Float(bitPattern: rd32(healthBuf, 0))
+        let currentHealth = readFloatLE(healthBuf, 0)
 
         let maxHealthOffset = 0x1ed8 + 2 * 4
         let maxHealthAddr = attrSet + maxHealthOffset
@@ -329,7 +381,7 @@ final class CheatPanelController: ObservableObject {
             setStatus("Gagal baca MaxHealth rc=\(rcMaxHealth)")
             return
         }
-        let maxHealth = Float(bitPattern: rd32(maxHealthBuf, 0))
+        let maxHealth = readFloatLE(maxHealthBuf, 0)
 
         // Toggle damage 2x
         if !damage2xEnabled {
@@ -339,9 +391,11 @@ final class CheatPanelController: ObservableObject {
             gMaxHealth = maxHealth
             gHealthDelta = 0
             setStatus("Damage 2x: ENABLED\nHealth=\(String(format: "%.2f", currentHealth))/\(String(format: "%.2f", maxHealth))")
+            "Damage: 2x".withCString { _ = cy_cheatpanel_set_button_title(rawProc, 5, $0) }
         } else {
             damage2xEnabled = false
             setStatus("Damage 2x: DISABLED")
+            "Damage: 1x".withCString { _ = cy_cheatpanel_set_button_title(rawProc, 5, $0) }
         }
     }
 
@@ -360,8 +414,11 @@ final class CheatPanelController: ObservableObject {
         if !teleportEnabled {
             teleportEnabled = true
             setStatus("Teleport: ENABLED\n(Offset marker belumresolve, but fitur aktif)")
+            "Teleport: ON".withCString { _ = cy_cheatpanel_set_button_title(rawProc, 6, $0) }
         } else {
             teleportEnabled = false
             setStatus("Teleport: DISABLED")
+            "Teleport: OFF".withCString { _ = cy_cheatpanel_set_button_title(rawProc, 6, $0) }
         }
     }
+}
