@@ -38,15 +38,25 @@ jobs:
         run: |
           chmod +x scripts/build_ipa.sh
           ./scripts/build_ipa.sh
+        env:
+          # Required for development builds without code signing
+          CODE_SIGNING_ALLOWED: "YES"
+          CODE_SIGNING_REQUIRED: "NO"
+          DEVELOPMENT_TEAM: "YOUR_TEAM_ID"
 
       - name: show errors
         if: failure()
         run: |
+          echo "=== BUILD DIRECTORY CONTENTS ==="
+          ls -R build || true
+          echo "=== LAST 50 LINES OF XCODEBUILD LOG ==="
           if [ -f build/xcodebuild.log ]; then
-            grep -n -A5 -E "error:|Undefined symbols|BUILD FAILED|commands failed" build/xcodebuild.log | head -150 || tail -80 build/xcodebuild.log
+            tail -50 build/xcodebuild.log
+            echo ""
+            echo "=== SEARCHING FOR ERRORS ==="
+            grep -n -E "error:|Error:|Undefined symbols|BUILD FAILED|commands failed" build/xcodebuild.log | head -80 || echo "No major errors found in tail"
           else
             echo "build/xcodebuild.log tidak ada"
-            ls -R build || true
           fi
 
       - name: upload log

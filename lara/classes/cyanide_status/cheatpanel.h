@@ -11,10 +11,13 @@
 #include <stdbool.h>
 
 enum {
-    kCheatPanelCmdNone       = 0,
-    kCheatPanelCmdInvincible = 1,
-    kCheatPanelCmdProbe      = 2,
-    kCheatPanelCmdClose      = 3,
+    kCheatPanelCmdNone           = 0,
+    kCheatPanelCmdInvincible   = 1,
+    kCheatPanelCmdProbe        = 2,
+    kCheatPanelCmdClose        = 3,
+    kCheatPanelCmdUnlimitedStamina = 4,
+    kCheatPanelCmdDamage2x     = 5,
+    kCheatPanelCmdTeleport     = 6,
 };
 
 bool cheatpanel_install_in_session(void);

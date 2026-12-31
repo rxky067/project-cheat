@@ -24,6 +24,15 @@ static uint64_t gCPStatusLabel = 0;
 static uint64_t gCPInvButton = 0;
 static uint64_t gCPProbeButton = 0;
 static uint64_t gCPCloseButton = 0;
+static bool gCPInvincibleEnabled = false;
+static bool gCPUnlimitedStaminaEnabled = false;
+static bool gCPDamage2xEnabled = false;
+static bool gCPTeleportEnabled = false;
+static float gCPLastHealth = 0;
+static float gCPLastMaxHealth = 0;
+static float gCPLastStamina = 0;
+static float gCPLastStaminaMax = 0;
+static float gCPLastHealthDelta = 0;
 
 static const double kCheatPanelWindowLevel = 999996.0;
 
@@ -295,6 +304,30 @@ bool cheatpanel_install_in_session(void)
     if (r_is_objc_ptr(close)) {
         cp_wire_button_command(close, panel, kCheatPanelCmdClose);
         r_msg2_main(panel, "addSubview:", close, 0, 0, 0);
+    }
+
+    uint64_t inv = cp_make_button("Invincible: OFF", innerX, 84.0, innerW, 40.0);
+    if (r_is_objc_ptr(inv)) {
+        cp_wire_button_command(inv, panel, kCheatPanelCmdInvincible);
+        r_msg2_main(panel, "addSubview:", inv, 0, 0, 0);
+    }
+
+    uint64_t stamina = cp_make_button("Stamina: " GBLANK "MAX", innerX, 130.0, innerW, 40.0);
+    if (r_is_objc_ptr(stamina)) {
+        cp_wire_button_command(stamina, panel, kCheatPanelCmdUnlimitedStamina);
+        r_msg2_main(panel, "addSubview:", stamina, 0, 0, 0);
+    }
+
+    uint64_t damage = cp_make_button("Damage: 1x", innerX, 176.0, innerW, 40.0);
+    if (r_is_objc_ptr(damage)) {
+        cp_wire_button_command(damage, panel, kCheatPanelCmdDamage2x);
+        r_msg2_main(panel, "addSubview:", damage, 0, 0, 0);
+    }
+
+    uint64_t teleport = cp_make_button("Teleport: PENDING", innerX, 222.0, innerW, 38.0);
+    if (r_is_objc_ptr(teleport)) {
+        cp_wire_button_command(teleport, panel, kCheatPanelCmdTeleport);
+        r_msg2_main(panel, "addSubview:", teleport, 0, 0, 0);
     }
 
     r_msg2_main(win, "setHidden:", 0, 0, 0, 0);

@@ -161,6 +161,19 @@ struct ModMenuView: View {
                 .buttonStyle(.bordered)
                 .disabled(isBusy)
 
+                Button {
+                    #if targetEnvironment(macCatalyst)
+                    NSPasteboard.general.setString(log, forType: .string)
+                    #else
+                    UIPasteboard.general.string = log
+                    #endif
+                    appendLog("log: di-copy ke clipboard")
+                } label: {
+                    Label("Copy Log", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(.bordered)
+                .disabled(isBusy)
+
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Preset 1.1.6")
                         .font(.caption).bold()
