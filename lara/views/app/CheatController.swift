@@ -16,7 +16,7 @@ final class CheatController: ObservableObject {
     @Published var damageMultiplier = 2
     @Published var teleportOn = false
 
-    static let damageMultiplierOptions = [2, 4, 6, 8, 10, 100]
+    static let damageMultiplierOptions = [2, 4, 6, 8, 10, 100, 1000, 10000, 100000, 1000000, 5000000]
 
     // Attribute slot indices from runtime FName table (codever=59 log):
     // Attack[1], Defence[2], MaxHealth[3], AffinityRate[6],
@@ -33,7 +33,9 @@ final class CheatController: ObservableObject {
     private let slotHealth: UInt64 = 241
     private let slotStamina: UInt64 = 322
     private let slotIsInvincible: UInt64 = 533
-    private let cheatMaxHealth: Float = 9_999_999
+    // Damage/Attack result dibatasi di bawah 2 miliar (limit integer 32-bit)
+    // supaya damage tetap brutal tapi tidak overflow/aneh di game.
+    private let maxDamageValue: Float = 2_000_000_000
 
     // ArashiAttributeComponent factor array at attrSet+0x3F0.
     // EArashiAttributeFactor: 1..4 = AttackCharacter/Weapon/Armor/ArtifactBasis,
@@ -61,7 +63,9 @@ final class CheatController: ObservableObject {
     private var teleportEnabled = false
     private var gBaseAttack: Float = 0
     private var gBaseAttackFactors: [Float] = []
+    private var gBaseAttackPctFactors: [Float] = []
     private var gBaseAttackFactorAttrSet: UInt64 = 0
+    private var gAppliedDamageScale: Float = 1
     private var gBaseSnapshotAttack: Float = 0
     private var gSnapshotAttackValid = false
     private var lastPawn: UInt64 = 0
@@ -84,10 +88,18 @@ final class CheatController: ObservableObject {
     }
 
     // Checked by laramgr.suspendForBackground on the main thread.
-    // Sekali sesi cheat dipakai, tetap pegang RemoteCall selama foreground;
-    // saat background carrier tetap di-suspend biar app-switcher kill aman.
+    // Sekali sesi cheat dipakai, tetap pegang RemoteCall selama foreground.
+    // Saat background: kalau ada toggle ON carrier tetap hidup (keepCarrierAliveInBackground);
+    // kalau tidak ada toggle ON carrier di-suspend biar app-switcher kill aman.
     var keepRemoteAliveForCheats: Bool {
         sessionKeepAlive || hasActiveCheat
+    }
+
+    // Kalau ada cheat ON, jangan suspend socket carrier / pause timer saat lara
+    // background. Audio keepalive bikin app tetap jalan, jadi timer 50ms bisa
+    // reacquire pawn/attrSet baru saat loading tanpa harus balik ke lara.
+    var keepCarrierAliveInBackground: Bool {
+        hasActiveCheat
     }
 
     var cachedGameInstance: UInt64 { lastGameInstance }
@@ -271,32 +283,79 @@ final class CheatController: ObservableObject {
             let (v, rc) = readFactorRC(&target, attrSet, idx)
             guard rc == 0, let v else {
                 gBaseAttackFactors = []
+                gBaseAttackPctFactors = []
                 gBaseAttackFactorAttrSet = 0
                 return (false, detail + "F\(idx)=GAGAL rc=\(rc); ")
             }
             values.append(v)
             detail += "F\(idx)=\(fmt(v)) "
         }
+        var pct: [Float] = []
+        for idx: UInt64 in [6, 7, 8, 9, 10] {
+            let (v, rc) = readFactorRC(&target, attrSet, idx)
+            if rc == 0, let v {
+                pct.append(v)
+            } else {
+                pct = []
+                break
+            }
+        }
         gBaseAttackFactors = values
+        gBaseAttackPctFactors = pct
         gBaseAttackFactorAttrSet = attrSet
         return (true, detail)
+    }
+
+    // Skala efektif yang sama dipakai untuk factor F1..F5 dan Attack[1].
+    // Hitung effective attack persis seperti formula game (F1..F4 pakai
+    // percentage F6..F9, +F5, lalu dikali (1 + F10*0.0001)), lalu turunkan
+    // scale supaya effective attack / Attack[1] tetap <= 2.000.000.000.
+    private func effectiveDamageScale(for multiplier: Int) -> Float {
+        let requested = Float(max(1, multiplier))
+        var scale = requested
+        if gBaseAttackFactors.count == attackFactorIndices.count {
+            let baseSum = gBaseAttackFactors.reduce(0, +)
+            if baseSum > 0 {
+                scale = min(scale, maxDamageValue / baseSum)
+            }
+            if gBaseAttackPctFactors.count == 5 {
+                let f = gBaseAttackFactors
+                let p = gBaseAttackPctFactors
+                let weighted = f[0] * (1 + p[0] * 0.0001)
+                    + f[1] * (1 + p[1] * 0.0001)
+                    + f[2] * (1 + p[2] * 0.0001)
+                    + f[3] * (1 + p[3] * 0.0001)
+                    + f[4]
+                let overall = max(0.0001, 1 + p[4] * 0.0001)
+                let baseEffective = weighted * overall
+                if baseEffective > 0 {
+                    scale = min(scale, maxDamageValue / baseEffective)
+                }
+            }
+        }
+        if gBaseAttack > 0 {
+            scale = min(scale, maxDamageValue / gBaseAttack)
+        }
+        return max(0, scale)
     }
 
     private func writeScaledAttackFactors(_ target: inout pa_target_t, attrSet: UInt64, multiplier: Int) -> (Bool, String) {
         guard gBaseAttackFactors.count == attackFactorIndices.count, gBaseAttackFactorAttrSet == attrSet else {
             return (false, "base factor belum ada / attrSet berubah")
         }
+        let scale = effectiveDamageScale(for: multiplier)
+        gAppliedDamageScale = scale
         var ok = true
-        var detail = ""
+        var detail = "scale=\(fmt(scale)) (req x\(multiplier), cap \(fmt(maxDamageValue))) "
         for (i, idx) in attackFactorIndices.enumerated() {
             let base = gBaseAttackFactors[i]
-            let targetVal = base * Float(multiplier)
+            let targetVal = min(base * scale, maxDamageValue)
             let rc = writeFactorRC(&target, attrSet, idx, targetVal)
             let (back, rcBack) = readFactorRC(&target, attrSet, idx)
             let tol = max(0.01, abs(targetVal) * 0.005)
             let good = rc == 0 && rcBack == 0 && back != nil && abs((back ?? 0) - targetVal) <= tol
             if !good { ok = false }
-            detail += "F\(idx) \(fmt(base))x\(multiplier)=\(fmt(targetVal)) rc=\(rc) back=\(fmt(back)); "
+            detail += "F\(idx) \(fmt(base))x\(fmt(scale))=\(fmt(targetVal)) rc=\(rc) back=\(fmt(back)); "
         }
         return (ok, detail)
     }
@@ -462,13 +521,18 @@ final class CheatController: ObservableObject {
 
         var writeFailed = false
         if invincibleFlagOn {
-            // Flags invincible + MaxHealth/Health besar biar satu hit damage raksasa tidak langsung mati.
+            // Perilaku health dari commit ab4b9fe: Health[241] selalu diisi
+            // MaxHealth[3] (tetap 100), tidak diubah jadi 9999999. Flags
+            // Invincible bikin player tidak mati walau kena hit raksasa.
             var one: UInt8 = 1
             if pr_write_buf(&target, pawn + 0x260, &one, 1) != 0 { writeFailed = true }
             if writeAttrRC(&target, attrSet, slotInvincible, 1) != 0 { writeFailed = true }
             if writeAttrRC(&target, attrSet, slotIsInvincible, 1) != 0 { writeFailed = true }
-            if writeAttrRC(&target, attrSet, slotMaxHealth, cheatMaxHealth) != 0 { writeFailed = true }
-            if writeAttrRC(&target, attrSet, slotHealth, cheatMaxHealth) != 0 { writeFailed = true }
+            if let maxH = readAttr(&target, attrSet, slotMaxHealth), maxH.isFinite, maxH > 0 {
+                if writeAttrRC(&target, attrSet, slotHealth, maxH) != 0 { writeFailed = true }
+            } else {
+                writeFailed = true
+            }
         }
 
         if unlimitedStaminaEnabled {
@@ -487,7 +551,9 @@ final class CheatController: ObservableObject {
                 let scaledFactors = writeScaledAttackFactors(&target, attrSet: attrSet, multiplier: gDamageMultiplier)
                 if !scaledFactors.0 { writeFailed = true }
             }
-            let scaledAttack = gBaseAttack * Float(gDamageMultiplier)
+            let scale = effectiveDamageScale(for: gDamageMultiplier)
+            gAppliedDamageScale = scale
+            let scaledAttack = min(gBaseAttack * scale, maxDamageValue)
             if writeAttrRC(&target, attrSet, slotAttack, scaledAttack) != 0 { writeFailed = true }
         }
 
@@ -772,13 +838,12 @@ final class CheatController: ObservableObject {
             let backInv = readAttr(&target, attrSet, slotInvincible)
             let rcIs = writeAttrRC(&target, attrSet, slotIsInvincible, 1)
             let backIs = readAttr(&target, attrSet, slotIsInvincible)
-            let rcMax = writeAttrRC(&target, attrSet, slotMaxHealth, cheatMaxHealth)
-            let backMax = readAttr(&target, attrSet, slotMaxHealth)
-            let rcHealth = writeAttrRC(&target, attrSet, slotHealth, cheatMaxHealth)
+            let targetHealth = maxH ?? 0
+            let rcHealth = targetHealth > 0 ? writeAttrRC(&target, attrSet, slotHealth, targetHealth) : -1
             let backHealth = readAttr(&target, attrSet, slotHealth)
             lines.append("step6 tulis Pawn+0x260=1 rc=\(rcFlag) readback=\(flagBack)")
             lines.append("step7 tulis Invincible[215]=1 rc=\(rcInv) readback=\(fmt(backInv)); IsInvincible[533]=1 rc=\(rcIs) readback=\(fmt(backIs))")
-            lines.append("step8 tulis MaxHealth[3]=\(fmt(cheatMaxHealth)) rc=\(rcMax) readback=\(fmt(backMax)); Health[241]=\(fmt(cheatMaxHealth)) rc=\(rcHealth) readback=\(fmt(backHealth))")
+            lines.append("step8 tulis Health[241]=MaxHealth[3]=\(fmt(targetHealth)) rc=\(rcHealth) readback=\(fmt(backHealth)) (MaxHealth tidak diubah, tetap 100)")
 
             invincibleOriginal = current
             invincibleAttrOriginal = invOld
@@ -788,8 +853,9 @@ final class CheatController: ObservableObject {
             invincibleFlagOn = true
             lastPawn = pawn
             lastAttrSet = attrSet
-            let ok = rcFlag == 0 && flagBack == 1 && rcInv == 0 && rcIs == 0 && (backInv ?? 0) > 0 && (backIs ?? 0) > 0 && rcMax == 0 && rcHealth == 0 && (backMax ?? 0) > cheatMaxHealth * 0.9 && (backHealth ?? 0) > cheatMaxHealth * 0.9
-            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Invincible ON (Pawn+0x260=1, Invincible[215]/IsInvincible[533]=1, MaxHealth[3]/Health[241]=9999999 tiap 50ms)")
+            let healthTol = max(0.01, abs(targetHealth) * 0.005)
+            let ok = rcFlag == 0 && flagBack == 1 && rcInv == 0 && rcIs == 0 && (backInv ?? 0) > 0 && (backIs ?? 0) > 0 && targetHealth > 0 && rcHealth == 0 && backHealth != nil && abs((backHealth ?? 0) - targetHealth) <= healthTol
+            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Invincible ON (Pawn+0x260=1, Invincible[215]/IsInvincible[533]=1, Health[241]=MaxHealth[3]=\(fmt(targetHealth)) tiap 50ms, tidak mati)")
         } else {
             if let o = invincibleAttrOriginal {
                 writeAttr(&target, attrSet, slotInvincible, o)
@@ -811,7 +877,7 @@ final class CheatController: ObservableObject {
             let curHealth = readAttr(&target, attrSet, slotHealth)
             lines.append("step5 restore Pawn+0x260=\(restore) rc=\(rcFlag) readback=\(flagBack)")
             lines.append("step6 restore Invincible[215]=\(fmt(backInv)) IsInvincible[533]=\(fmt(backIs))")
-            lines.append("step7 MaxHealth[3]=\(fmt(curMax)) Health[241]=\(fmt(curHealth)) dibiarkan (tidak di-reset saat OFF)")
+            lines.append("step7 MaxHealth[3]=\(fmt(curMax)) Health[241]=\(fmt(curHealth)) dibiarkan (HP tetap, tidak di-reset saat OFF)")
             invincibleFlagOn = false
             let ok = rcFlag == 0 && flagBack == restore
             lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Invincible OFF (HP tidak di-reset)")
@@ -916,9 +982,9 @@ final class CheatController: ObservableObject {
         lines.append("step4 baca Attack[1] sekarang=\(fmt(currentAtk)) base tersimpan=\(fmt(gBaseAttack))")
         if gBaseAttack <= 0 {
             if let currentAtk, currentAtk > 0 {
-                let oldScale = Float(max(1, oldMultiplier))
+                let oldScale = gAppliedDamageScale > 0 ? gAppliedDamageScale : Float(max(1, oldMultiplier))
                 gBaseAttack = currentAtk / oldScale
-                lines.append("step4b base Attack dipulihkan dari Attack sekarang / x\(oldMultiplier)=\(fmt(gBaseAttack))")
+                lines.append("step4b base Attack dipulihkan dari Attack sekarang / scale \(fmt(oldScale))=\(fmt(gBaseAttack))")
             } else {
                 lines.append("RESULT: GAGAL - base Attack tidak tersedia")
                 setStatus(lines.joined(separator: "\n"))
@@ -937,10 +1003,12 @@ final class CheatController: ObservableObject {
         let factorWrite = writeScaledAttackFactors(&target, attrSet: attrSet, multiplier: newMultiplier)
         lines.append("step5 tulis factor array \(factorWrite.1)")
 
-        let targetAttack = gBaseAttack * Float(newMultiplier)
+        let scale = effectiveDamageScale(for: newMultiplier)
+        gAppliedDamageScale = scale
+        let targetAttack = min(gBaseAttack * scale, maxDamageValue)
         let rcAttr = writeAttrRC(&target, attrSet, slotAttack, targetAttack)
         let backAttr = readAttr(&target, attrSet, slotAttack)
-        lines.append("step6 tulis attrSet Attack[1]=\(fmt(gBaseAttack)) x \(newMultiplier) = \(fmt(targetAttack)) rc=\(rcAttr) readback=\(fmt(backAttr))")
+        lines.append("step6 tulis attrSet Attack[1]=\(fmt(gBaseAttack)) x scale \(fmt(scale)) = \(fmt(targetAttack)) (cap \(fmt(maxDamageValue))) rc=\(rcAttr) readback=\(fmt(backAttr))")
 
         lastPawn = pawn
         if rcAttr == 0 && factorWrite.0 {
@@ -954,8 +1022,8 @@ final class CheatController: ObservableObject {
         let tol = max(1.0, targetAttack * 0.05)
         let attrOk = rcAttr == 0 && backAttr != nil && abs((backAttr ?? 0) - targetAttack) <= tol
         let ok = attrOk && factorWrite.0
-        lines.append("step7 timer 50ms reassert factor array + attrSet Attack[1]=base x \(newMultiplier)")
-        lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(newMultiplier) ON (Attack[1] \(fmt(gBaseAttack)) -> \(fmt(targetAttack)), factor combat ikut discale)")
+        lines.append("step7 timer 50ms reassert factor array + attrSet Attack[1]=base x scale \(fmt(scale)) (cap \(fmt(maxDamageValue)))")
+        lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(newMultiplier) ON (Attack[1] \(fmt(gBaseAttack)) -> \(fmt(targetAttack)), factor combat ikut discale, cap <= \(fmt(maxDamageValue)))")
         setStatus(lines.joined(separator: "\n"))
     }
 
@@ -1031,9 +1099,11 @@ final class CheatController: ObservableObject {
             }
             gBaseAttack = atk
             gBaseSnapshotAttack = (snapAtk ?? 0) > 0 ? (snapAtk ?? atk) : atk
-            let scaledAtk = atk * Float(multiplier)
+            let scale = effectiveDamageScale(for: multiplier)
+            gAppliedDamageScale = scale
+            let scaledAtk = min(atk * scale, maxDamageValue)
             let snapMatchesBase = snapAtk != nil && abs((snapAtk ?? 0) - atk) <= max(1.0, atk * 0.05)
-            let snapMatchesScaled = snapAtk != nil && abs((snapAtk ?? 0) - scaledAtk) <= max(1.0, atk * 0.10)
+            let snapMatchesScaled = snapAtk != nil && abs((snapAtk ?? 0) - scaledAtk) <= max(1.0, scaledAtk * 0.10)
             gSnapshotAttackValid = snapshot != 0 && (snapMatchesBase || snapMatchesScaled)
 
             let factorWrite = writeScaledAttackFactors(&target, attrSet: attrSet, multiplier: multiplier)
@@ -1041,7 +1111,7 @@ final class CheatController: ObservableObject {
 
             let rcAttr = writeAttrRC(&target, attrSet, slotAttack, scaledAtk)
             let backAttr = readAttr(&target, attrSet, slotAttack)
-            lines.append("step8 tulis attrSet Attack[1]=\(fmt(atk)) x \(multiplier) = \(fmt(scaledAtk)) rc=\(rcAttr) readback=\(fmt(backAttr))")
+            lines.append("step8 tulis attrSet Attack[1]=\(fmt(atk)) x scale \(fmt(scale)) = \(fmt(scaledAtk)) (cap \(fmt(maxDamageValue))) rc=\(rcAttr) readback=\(fmt(backAttr))")
 
             damage2xEnabled = true
             lastPawn = pawn
@@ -1049,8 +1119,8 @@ final class CheatController: ObservableObject {
             let tol = max(1.0, scaledAtk * 0.05)
             let attrOk = rcAttr == 0 && backAttr != nil && abs((backAttr ?? 0) - scaledAtk) <= tol
             let ok = attrOk && factorWrite.0
-            lines.append("step9 timer 50ms akan reassert factor array basis/bonus + attrSet Attack[1]=base x \(multiplier)")
-            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(multiplier) ON (factor combat + Attack[1] \(fmt(atk)) -> \(fmt(scaledAtk)))")
+            lines.append("step9 timer 50ms akan reassert factor array basis/bonus + attrSet Attack[1]=base x scale \(fmt(scale)) (cap \(fmt(maxDamageValue)))")
+            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(multiplier) ON (factor combat + Attack[1] \(fmt(atk)) -> \(fmt(scaledAtk)), cap <= \(fmt(maxDamageValue)))")
         } else {
             let baseAtk = gBaseAttack > 0 ? gBaseAttack : (atk ?? 0)
             let factorRestore = restoreAttackFactors(&target, attrSet: attrSet)
@@ -1062,7 +1132,9 @@ final class CheatController: ObservableObject {
             damage2xEnabled = false
             gSnapshotAttackValid = false
             gBaseAttackFactors = []
+            gBaseAttackPctFactors = []
             gBaseAttackFactorAttrSet = 0
+            gAppliedDamageScale = 1
             let ok = rcAttr == 0 && factorRestore.0
             lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(multiplier) OFF (factor array + Attack[1] dipulihkan)")
         }

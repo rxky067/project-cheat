@@ -446,13 +446,18 @@ final class laramgr: ObservableObject {
             completion()
             return
         }
-        // Cheats tetap butuh exploit context, tapi socket carrier HARUS tetap
-        // di-suspend sebelum app di-SIGKILL dari app switcher. Kalau carrier
-        // dibiarkan aktif, kernel socket queue nunjuk ke fake mbuf user-page
-        // dan iPhone panic sbflush (#94).
-        CheatController.shared.setBackgroundPaused(true)
-        if CheatController.shared.keepRemoteAliveForCheats {
-            logmsg("lifecycle background: cheat active; suspending RemoteCall + carrier safely")
+        // Kalau cheat sedang ON, carrier + timer 50ms tetap hidup di background
+        // (audio keepalive sudah aktif) supaya reacquire pawn/attrSet baru saat
+        // loading langsung jalan tanpa harus balik ke lara. Kalau tidak ada
+        // cheat ON, carrier tetap di-suspend biar app-switcher kill aman.
+        let keepCarrierForCheats = CheatController.shared.keepCarrierAliveInBackground
+        if keepCarrierForCheats {
+            logmsg("lifecycle background: cheat active; carrier + timer tetap hidup di background")
+        } else {
+            CheatController.shared.setBackgroundPaused(true)
+            if CheatController.shared.keepRemoteAliveForCheats {
+                logmsg("lifecycle background: cheat aktif tapi tidak ada toggle ON; suspending RemoteCall + carrier safely")
+            }
         }
         backgroundSuspendInFlight = true
         sceneIsActive = false
@@ -478,9 +483,14 @@ final class laramgr: ObservableObject {
             yt?.destroy()
             // Restore the kernel socket queue and close the carrier fds so an
             // app-switcher SIGKILL cannot tear down a socket pointing at our
-            // user-page fake mbuf (#94).
-            ds_suspend_carrier()
-            print("[lifecycle] suspendForBackground cleanup done (carrier suspended)")
+            // user-page fake mbuf (#94). Kalau cheat ON, carrier sengaja
+            // dibiarkan aktif untuk timer background.
+            if keepCarrierForCheats {
+                print("[lifecycle] suspendForBackground cleanup done (carrier kept active for cheat)")
+            } else {
+                ds_suspend_carrier()
+                print("[lifecycle] suspendForBackground cleanup done (carrier suspended)")
+            }
             fflush(stdout)
             DispatchQueue.main.async {
                 guard let self else { return }
