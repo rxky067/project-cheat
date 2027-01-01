@@ -483,10 +483,12 @@ final class laramgr: ObservableObject {
             yt?.destroy()
             // Restore the kernel socket queue and close the carrier fds so an
             // app-switcher SIGKILL cannot tear down a socket pointing at our
-            // user-page fake mbuf (#94). Kalau cheat ON, carrier sengaja
-            // dibiarkan aktif untuk timer background.
+            // user-page fake mbuf (#94). Kalau cheat ON, carrier tetap hidup
+            // untuk timer background tetapi queue-nya di-park (fake mbuf dilepas)
+            // supaya SIGKILL saat idle tidak panic sbflush.
             if keepCarrierForCheats {
-                print("[lifecycle] suspendForBackground cleanup done (carrier kept active for cheat)")
+                ds_park_carrier()
+                print("[lifecycle] suspendForBackground cleanup done (carrier kept active for cheat, parked)")
             } else {
                 ds_suspend_carrier()
                 print("[lifecycle] suspendForBackground cleanup done (carrier suspended)")
@@ -604,6 +606,7 @@ final class laramgr: ObservableObject {
         vfsprogress = 0.0
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            defer { ds_park_carrier() }
             let r = vfs_init()
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -631,6 +634,7 @@ final class laramgr: ObservableObject {
         sbx_setlogcallback(laramgr.sbxlogcallback)
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            defer { ds_park_carrier() }
             let r = sbx_escape(ds_get_our_proc())
             DispatchQueue.main.async {
                 guard let self else { return }

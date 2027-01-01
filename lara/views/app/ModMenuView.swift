@@ -302,6 +302,7 @@ struct ModMenuView: View {
         isBusy = true
         appendLog("invincible: attach pid=\(targetPid) …")
         DispatchQueue.global(qos: .userInitiated).async {
+            defer { ds_park_carrier() }
             var target = pa_target_t()
             let rcAttach = pa_attach_by_pid(targetPid, &target)
             guard rcAttach == 0 else {
@@ -466,6 +467,7 @@ struct ModMenuView: View {
 
         isBusy = true
         DispatchQueue.global(qos: .userInitiated).async {
+            defer { ds_park_carrier() }
             var target = pa_target_t()
             let rcAttach = pa_attach_by_pid(targetPid, &target)
             guard rcAttach == 0 else {
@@ -551,6 +553,7 @@ struct ModMenuView: View {
         isBusy = true
         appendLog("debug player: attach pid=\(targetPid) …")
         DispatchQueue.global(qos: .userInitiated).async {
+            defer { ds_park_carrier() }
             var target = pa_target_t()
             let rcAttach = pa_attach_by_pid(targetPid, &target)
             guard rcAttach == 0 else {
@@ -578,7 +581,7 @@ struct ModMenuView: View {
 
             func hx(_ v: UInt64) -> String { "0x" + String(v, radix: 16) }
             var lines: [String] = []
-            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=101")
+            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=102")
 
             let gworldAddr = base + 0xCE4F450
             let (gworldRaw, rcGW) = modRead64(&target, gworldAddr)

@@ -167,6 +167,7 @@ struct RuntimePatcherView: View {
         isBusy = true
         appendLog("attach name=\(name)")
         DispatchQueue.global(qos: .userInitiated).async {
+            defer { ds_park_carrier() }
             var target = pa_target_t()
             let rc = name.withCString { cname in
                 pa_attach_by_name(cname, &target)
@@ -202,6 +203,7 @@ struct RuntimePatcherView: View {
         isBusy = true
         appendLog("attach game (by name/bundle fallback)")
         DispatchQueue.global(qos: .userInitiated).async {
+            defer { ds_park_carrier() }
             var target = pa_target_t()
             let rc = pa_attach_game(&target)
             DispatchQueue.main.async {
@@ -240,6 +242,7 @@ struct RuntimePatcherView: View {
         skipAnogsTest = false
         appendLog("patching anogs 1.1.6 mode=\(mode) …")
         DispatchQueue.global(qos: .userInitiated).async {
+            defer { ds_park_carrier() }
             var target = pa_target_t()
             let rcAttach = pa_attach_by_pid(pid, &target)
             guard rcAttach == 0 else {
@@ -356,6 +359,7 @@ struct RuntimePatcherView: View {
         isBusy = true
         appendLog("test read anogs image base …")
         DispatchQueue.global(qos: .userInitiated).async {
+            defer { ds_park_carrier() }
             var target = pa_target_t()
             let rcAttach = pa_attach_by_pid(pid, &target)
             guard rcAttach == 0 else {

@@ -242,6 +242,7 @@ final class CheatController: ObservableObject {
         ensureKeepAlive()
         queue.async { [weak self] in
             guard let self else { return }
+            defer { ds_park_carrier() }
             switch command {
             case 1: self.toggleInvincible()
             case 4: self.toggleUnlimitedStamina()
@@ -273,6 +274,7 @@ final class CheatController: ObservableObject {
         ensureKeepAlive()
         queue.async { [weak self] in
             guard let self else { return }
+            defer { ds_park_carrier() }
             let oldMultiplier = self.gDamageMultiplier
             self.gDamageMultiplier = value
             DispatchQueue.main.async {
@@ -396,6 +398,8 @@ final class CheatController: ObservableObject {
             // Tunggu callback timer yang mungkin masih jalan sebelum carrier boleh disentuh.
             queue.sync {}
             // Jangan matikan audio keepalive / carrier saat OFF; biarkan sesi tetap hidup.
+            // Tapi park queue-nya supaya aman kalau lara di-force-quit di foreground.
+            queue.async { ds_park_carrier() }
         }
     }
 
@@ -1685,6 +1689,10 @@ final class CheatController: ObservableObject {
 
     private func applyActiveCheats() {
         guard hasActiveCheat else { return }
+        // Selalu park carrier di akhir tick: fake mbuf dilepas dari socket queue
+        // sehingga SIGKILL/force-quit saat idle tidak memicu panic sbflush.
+        // kread64/kwrite64 akan unpark otomatis saat tick berikutnya.
+        defer { ds_park_carrier() }
         pauseLock.lock()
         let paused = pausedForBackground
         let resetting = targetResetInProgress
