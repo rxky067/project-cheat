@@ -434,6 +434,27 @@ final class CheatController: ObservableObject {
         return true
     }
 
+    // Factor source snapshot harus cocok dengan factor attrSet player
+    // (base atau scaled) atau masih all-zero sebelum terisi. Ini membuang
+    // object random yang factor-nya angka finite tapi ngawur.
+    private func snapshotMatchesAttackBase(_ target: inout pa_target_t, _ wrapper: UInt64, scale: Float) -> Bool {
+        guard gBaseAttackFactors.count == attackFactorIndices.count else { return true }
+        var vals: [Float] = []
+        for idx in attackFactorIndices {
+            guard let v = readSnapAttr(&target, wrapper, idx), v.isFinite else { return false }
+            vals.append(v)
+        }
+        if vals.allSatisfy({ abs($0) <= 0.0001 }) { return true }
+        for (i, v) in vals.enumerated() {
+            let base = gBaseAttackFactors[i]
+            let scaled = min(base * scale, maxDamageValue)
+            let okBase = abs(v - base) <= max(0.01, abs(base) * 0.01)
+            let okScaled = abs(v - scaled) <= max(0.01, abs(scaled) * 0.005)
+            if !okBase && !okScaled { return false }
+        }
+        return true
+    }
+
     // UArashiDamageComputationParameter: object dengan +0x628 = method
     // (diisi Execute), +0x1f28 = 4 (diisi Execute), +0x400 = SOURCE wrapper,
     // +0x408 = TARGET wrapper. Tolak CDO/UClass yang wrapper-nya alamat image
@@ -453,7 +474,8 @@ final class CheatController: ObservableObject {
             let dist = src > tgt ? src - tgt : tgt - src
             // Wrapper source butuh field sampai +0xd0 dan target sampai +0x78;
             // dua object valid tidak mungkin hanya 0x20 terpisah.
-            if dist >= 0x80, snapshotFactorsPlausible(&target, src) {
+            if dist >= 0x80, snapshotFactorsPlausible(&target, src),
+               snapshotMatchesAttackBase(&target, src, scale: gAppliedDamageScale) {
                 wrappersHeap = true
             }
         }
@@ -558,6 +580,21 @@ final class CheatController: ObservableObject {
                     gDamageParam = p
                     detail += " -> PILIH param=\(hex(p))"
                     return (p, a, detail)
+                }
+            }
+        }
+        // Owner attack component kemungkinan besar = komponen attribute di
+        // pawn+0xFA0 (punya attrSet di +0xD8). Cek +0x5F8 / +0x1F18 langsung.
+        let (comp, rcComp) = modRead64(&target, pawn + 0xFA0)
+        if rcComp == 0, isPtr(comp) {
+            for (off, label) in [(UInt64(0x5F8), "comp+0x5F8"), (UInt64(0x1F18), "comp+0x1F18")] {
+                let (p, rcP) = modRead64(&target, comp + off)
+                detail += " | \(label)=\(hex(p)) rc=\(rcP)"
+                if rcP == 0, looksLikeDamageParam(&target, p) {
+                    gAttackComp = comp
+                    gDamageParam = p
+                    detail += " -> PILIH param=\(hex(p))"
+                    return (p, comp, detail)
                 }
             }
         }
