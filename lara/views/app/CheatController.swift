@@ -57,6 +57,10 @@ final class CheatController: ObservableObject {
     // Faktor pengali extra attr dibatasi 100x; effective attack utama dibagi
     // budget ini supaya gabungan primary + extra attr tetap <= maxDamageValue.
     private let maxExtraDamageFactor: Float = 100
+    // Mode Free Hunt saja: matikan layer extra attr + scan attrSet kedua
+    // (penyebab restart codever=97/98). Damage Free Hunt balik ke jalur factor
+    // array + Attack[1] + snapshot yang sudah terbukti stabil.
+    private let freeHuntOnlyMode = true
     // Effective attack dibatasi 1 miliar supaya setelah dikali multiplier
     // skill game, final damage tetap di bawah 2 miliar dan tidak overflow
     // (x5.000.000 yang mentok 2 miliar bikin damage harder hunt tidak keluar).
@@ -487,12 +491,14 @@ final class CheatController: ObservableObject {
     }
 
     private func extraFactorBudget(for multiplier: Int) -> Float {
+        if freeHuntOnlyMode { return 1 }
         // Extra stat (Damage%/AtkMult/element) selalu discale sesuai multiplier
         // yang dipilih; budget effective attack dibagi ef supaya tetap <= cap.
         return min(Float(max(1, multiplier)), maxExtraDamageFactor)
     }
 
     private func currentAttackCap(extraFactor: Float? = nil) -> Float {
+        if freeHuntOnlyMode { return maxDamageValue }
         let ef = max(1, extraFactor ?? gExtraFactorBudget)
         // Primary + semua secondary attrSet dibagi rata supaya total budget <= maxDamageValue.
         let targets = Float(max(1, 1 + gSecondaryAttrBases.count))
@@ -1268,9 +1274,9 @@ final class CheatController: ObservableObject {
     // pilih skor tertinggi, jangan berhenti di false positive CDO.
     private func scanPawnForDamageParam(_ target: inout pa_target_t, pawn: UInt64)
         -> (param: UInt64, attackComp: UInt64, offset: UInt64, field: UInt64, detail: String) {
-        // 0x2000 biar field attack/param yang agak jauh (dulu 0x1048/0x10c0/
-        // 0x11e8/0x12e0) tetap kelihatan, termasuk varian Challenge.
-        let total = 0x2000
+        // Free Hunt saja: range 0x1400 cukup (field 0x1048/0x10c0/0x11e8/
+        // 0x12e0 masuk), lebih ringan dan tidak baca area ekstra tiap tick.
+        let total = 0x1400
         var off = 0
         var bestParam: UInt64 = 0
         var bestComp: UInt64 = 0
@@ -1712,8 +1718,10 @@ final class CheatController: ObservableObject {
             if damage2xEnabled {
                 gDamageParam = 0
                 gAttackComp = 0
-                gDamageExtraApplied = false
-                clearDamageLayerState()
+                if !freeHuntOnlyMode {
+                    gDamageExtraApplied = false
+                    clearDamageLayerState()
+                }
                 let dp = resolveDamageParamInfo(&target, pawn: pawn)
                 paramForLog = dp.param
                 attackForLog = dp.attackComp
@@ -1721,7 +1729,7 @@ final class CheatController: ObservableObject {
                 snapForLog = snapshot
                 captureDamageBase(&target, attrSet: attrSet, snapshot: snapshot)
             }
-            let layerPrep = damage2xEnabled ? prepareDamageLayers(&target, pawn: pawn, primaryAttrSet: attrSet) : ""
+            let layerPrep = (damage2xEnabled && !freeHuntOnlyMode) ? prepareDamageLayers(&target, pawn: pawn, primaryAttrSet: attrSet) : ""
             let reScale = effectiveDamageScale(for: gDamageMultiplier)
             let reAtk = min(gBaseAttack * reScale, maxDamageValue)
             let baseFactorSum = gBaseAttackFactors.reduce(0, +)
@@ -1767,7 +1775,7 @@ final class CheatController: ObservableObject {
                 if !cap.0 { writeFailed = true }
             }
             // Scan/capture layer extra dulu supaya budget cap tahu jumlah attrSet kedua.
-            let layerPrep = prepareDamageLayers(&target, pawn: pawn, primaryAttrSet: attrSet)
+            let layerPrep = freeHuntOnlyMode ? "freeHuntOnly skip" : prepareDamageLayers(&target, pawn: pawn, primaryAttrSet: attrSet)
             if gBaseAttackFactors.count == attackFactorIndices.count {
                 let scaledFactors = writeScaledAttackFactors(&target, attrSet: attrSet, multiplier: gDamageMultiplier)
                 if !scaledFactors.0 { writeFailed = true }
@@ -1777,7 +1785,7 @@ final class CheatController: ObservableObject {
             let attackCapNow = currentAttackCap()
             let scaledAttack = min(gBaseAttack * scale, attackCapNow)
             if writeAttrIfNeeded(&target, attrSet, slotAttack, scaledAttack) != 0 { writeFailed = true }
-            let layerWrite = applyDamageLayers(&target, attrSet: attrSet, scale: scale, extraFactor: gExtraFactorBudget)
+            let layerWrite = freeHuntOnlyMode ? (true, "freeHuntOnly skip") : applyDamageLayers(&target, attrSet: attrSet, scale: scale, extraFactor: gExtraFactorBudget)
             if !layerWrite.0 { writeFailed = true }
             var attrNow = "attrAtkNow=\(fmt(readAttr(&target, attrSet, slotAttack))) attrFNow=["
             for idx: UInt64 in 1...10 {
@@ -2288,7 +2296,7 @@ final class CheatController: ObservableObject {
                 return
             }
         }
-        let layerPrep = prepareDamageLayers(&target, pawn: pawn, primaryAttrSet: attrSet)
+        let layerPrep = freeHuntOnlyMode ? "freeHuntOnly skip" : prepareDamageLayers(&target, pawn: pawn, primaryAttrSet: attrSet)
         lines.append("step4d layer extra+secondary: \(layerPrep)")
 
         let factorWrite = writeScaledAttackFactors(&target, attrSet: attrSet, multiplier: newMultiplier)
@@ -2302,7 +2310,7 @@ final class CheatController: ObservableObject {
         let backAttr = readAttr(&target, attrSet, slotAttack)
         lines.append("step6 tulis attrSet Attack[1]=\(fmt(gBaseAttack)) x scale \(fmt(scale)) = \(fmt(targetAttack)) (cap \(fmt(attackCapNow)), extraBudget=\(fmt(gExtraFactorBudget))) rc=\(rcAttr) readback=\(fmt(backAttr))")
 
-        let layerWrite = applyDamageLayers(&target, attrSet: attrSet, scale: scale, extraFactor: gExtraFactorBudget)
+        let layerWrite = freeHuntOnlyMode ? (true, "freeHuntOnly skip") : applyDamageLayers(&target, attrSet: attrSet, scale: scale, extraFactor: gExtraFactorBudget)
         lines.append("step6c tulis layer extra+secondary: \(layerWrite.0 ? "OK" : "GAGAL") \(layerWrite.1)")
 
         lastPawn = pawn
@@ -2395,8 +2403,8 @@ final class CheatController: ObservableObject {
             }
             gBaseAttack = atk
             gBaseSnapshotAttack = (snapAtk ?? 0) > 0 ? (snapAtk ?? atk) : atk
-            clearDamageLayerState()
-            let layerPrep = prepareDamageLayers(&target, pawn: pawn, primaryAttrSet: attrSet)
+            if !freeHuntOnlyMode { clearDamageLayerState() }
+            let layerPrep = freeHuntOnlyMode ? "freeHuntOnly skip" : prepareDamageLayers(&target, pawn: pawn, primaryAttrSet: attrSet)
             lines.append("step6b layer extra+secondary: \(layerPrep)")
             let scale = effectiveDamageScale(for: multiplier)
             gAppliedDamageScale = scale
@@ -2413,7 +2421,7 @@ final class CheatController: ObservableObject {
             let backAttr = readAttr(&target, attrSet, slotAttack)
             lines.append("step8 tulis attrSet Attack[1]=\(fmt(atk)) x scale \(fmt(scale)) = \(fmt(scaledAtk)) (cap \(fmt(attackCapNow)), extraBudget=\(fmt(gExtraFactorBudget))) rc=\(rcAttr) readback=\(fmt(backAttr))")
 
-            let layerWrite = applyDamageLayers(&target, attrSet: attrSet, scale: scale, extraFactor: gExtraFactorBudget)
+            let layerWrite = freeHuntOnlyMode ? (true, "freeHuntOnly skip") : applyDamageLayers(&target, attrSet: attrSet, scale: scale, extraFactor: gExtraFactorBudget)
             lines.append("step8b tulis layer extra+secondary: \(layerWrite.0 ? "OK" : "GAGAL") \(layerWrite.1)")
 
             damage2xEnabled = true
@@ -2433,7 +2441,7 @@ final class CheatController: ObservableObject {
             lines.append("step7 restore attrSet Attack[1]=\(fmt(baseAtk)) rc=\(rcAttr) readback=\(fmt(backAttr))")
             let snapRestore = restoreSnapshotFactors(&target, snapshot: snapshot)
             lines.append("step8 restore factor snapshot source: \(snapRestore.0 ? "OK" : "GAGAL/skip") \(snapRestore.1)")
-            let layerRestore = restoreDamageLayers(&target, attrSet: attrSet)
+            let layerRestore = freeHuntOnlyMode ? (true, "freeHuntOnly skip") : restoreDamageLayers(&target, attrSet: attrSet)
             lines.append("step8b restore layer extra+secondary: \(layerRestore.0 ? "OK" : "GAGAL") \(layerRestore.1)")
 
             damage2xEnabled = false
