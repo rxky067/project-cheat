@@ -70,6 +70,8 @@ final class CheatController: ObservableObject {
     private var gAppliedDamageScale: Float = 1
     private var gAttackComp: UInt64 = 0
     private var gDamageParam: UInt64 = 0
+    private var gDamageParamPawnOffset: UInt64 = 0
+    private var gDamageParamFieldOffset: UInt64 = 0
     private var lastDamageScanNs: UInt64 = 0
     private var gImageBase: UInt64 = 0
     private var gImageSize: UInt64 = 0
@@ -337,6 +339,8 @@ final class CheatController: ObservableObject {
         if rawSum <= 0, let atk = readAttr(&target, attrSet, slotAttack), atk.isFinite, atk > 0 {
             values = [atk, 0, 0, 0, 0]
             detail += "FALLBACK F1=Attack[1]=\(fmt(atk)) (raw factor 0) "
+            // Jangan simpan raw 0: saat OFF nanti factor malah dipulihkan ke 0.
+            gBaseAttackFactorsRaw = values
         }
         gBaseAttackFactors = values
         gBaseAttackPctFactors = pct
@@ -506,12 +510,14 @@ final class CheatController: ObservableObject {
     // (cache UArashiNativeAdventurerAttackComponent). Kumpulkan kandidat,
     // pilih skor tertinggi, jangan berhenti di false positive CDO.
     private func scanPawnForDamageParam(_ target: inout pa_target_t, pawn: UInt64)
-        -> (param: UInt64, attackComp: UInt64, detail: String) {
+        -> (param: UInt64, attackComp: UInt64, offset: UInt64, field: UInt64, detail: String) {
         let total = 0x1400
         var off = 0
         var bestParam: UInt64 = 0
         var bestComp: UInt64 = 0
         var bestScore = 0
+        var bestOffset: UInt64 = 0
+        var bestField: UInt64 = 0
         var bestLabel = ""
         var candCount = 0
         while off < total {
@@ -529,6 +535,8 @@ final class CheatController: ObservableObject {
                                 bestScore = sc
                                 bestParam = v
                                 bestComp = 0
+                                bestOffset = UInt64(off + i)
+                                bestField = 0
                                 bestLabel = "pawn+\(hex(UInt64(off + i))) direct=\(hex(v)) score=\(sc)"
                             }
                         }
@@ -541,6 +549,8 @@ final class CheatController: ObservableObject {
                                     bestScore = sc
                                     bestParam = p
                                     bestComp = v
+                                    bestOffset = UInt64(off + i)
+                                    bestField = field
                                     bestLabel = "pawn+\(hex(UInt64(off + i))) -> \(label)=\(hex(p)) score=\(sc)"
                                 }
                             }
@@ -552,9 +562,9 @@ final class CheatController: ObservableObject {
             off += sz
         }
         if bestParam != 0 {
-            return (bestParam, bestComp, "\(bestLabel) cand=\(candCount)")
+            return (bestParam, bestComp, bestOffset, bestField, "\(bestLabel) cand=\(candCount)")
         }
-        return (0, 0, "scan pawn tidak ketemu damage param cand=0")
+        return (0, 0, 0, 0, "scan pawn tidak ketemu damage param cand=0")
     }
 
     private func resolveDamageParamInfo(_ target: inout pa_target_t, pawn: UInt64, allowScan: Bool = true)
@@ -564,6 +574,30 @@ final class CheatController: ObservableObject {
         }
         gDamageParam = 0
         var detail = ""
+        // Fast path: offset pawn yang dulu berhasil nemu param asli. Param
+        // damage bisa transient (dibuat saat serangan), jadi baca lokasi ini
+        // tiap tick tanpa scan penuh.
+        if gDamageParamPawnOffset != 0 {
+            let (obj, rcObj) = modRead64(&target, pawn + gDamageParamPawnOffset)
+            if rcObj == 0, isPtr(obj) {
+                if gDamageParamFieldOffset == 0 {
+                    if looksLikeDamageParam(&target, obj) {
+                        gDamageParam = obj
+                        detail += "known pawn+\(hex(gDamageParamPawnOffset)) direct=\(hex(obj))"
+                        return (obj, gAttackComp, detail)
+                    }
+                } else {
+                    let (p, rcP) = modRead64(&target, obj + gDamageParamFieldOffset)
+                    detail += "known pawn+\(hex(gDamageParamPawnOffset))->+\(hex(gDamageParamFieldOffset))=\(hex(p)) rc=\(rcP)"
+                    if rcP == 0, looksLikeDamageParam(&target, p) {
+                        gAttackComp = obj
+                        gDamageParam = p
+                        detail += " -> PILIH param=\(hex(p))"
+                        return (p, obj, detail)
+                    }
+                }
+            }
+        }
         let (a, rcA) = modRead64(&target, pawn + 0x5F8)
         detail += "pawn+0x5F8=\(hex(a)) rc=\(rcA)"
         if rcA == 0, isPtr(a) {
@@ -593,6 +627,8 @@ final class CheatController: ObservableObject {
                 if rcP == 0, looksLikeDamageParam(&target, p) {
                     gAttackComp = comp
                     gDamageParam = p
+                    gDamageParamPawnOffset = 0xFA0
+                    gDamageParamFieldOffset = off
                     detail += " -> PILIH param=\(hex(p))"
                     return (p, comp, detail)
                 }
@@ -600,13 +636,15 @@ final class CheatController: ObservableObject {
         }
         if allowScan {
             let now = DispatchTime.now().uptimeNanoseconds
-            if lastDamageScanNs == 0 || now &- lastDamageScanNs >= 1_000_000_000 {
+            if lastDamageScanNs == 0 || now &- lastDamageScanNs >= 200_000_000 {
                 lastDamageScanNs = now
                 let scanned = scanPawnForDamageParam(&target, pawn: pawn)
                 detail += " | scan: \(scanned.detail)"
                 if scanned.param != 0 {
                     gAttackComp = scanned.attackComp
                     gDamageParam = scanned.param
+                    gDamageParamPawnOffset = scanned.offset
+                    gDamageParamFieldOffset = scanned.field
                     return (scanned.param, scanned.attackComp, detail)
                 }
             } else {
@@ -720,8 +758,8 @@ final class CheatController: ObservableObject {
             let tgtStr = tgtFactors.map { String(format: "%.2f", $0) }.joined(separator: ",")
             let srcMetaStr = srcMeta.map { fmt($0) }.joined(separator: ",")
             let tgtMetaStr = tgtMeta.map { fmt($0) }.joined(separator: ",")
-            key = "\(hex(param))|\(hex(src))|\(hex(tgt))|\(effAtk ?? -1)|\(dmg ?? -1)|\(mult ?? -1)|\(phys ?? -1)|\(tgtDef)|\(srcFactors)|\(tgtFactors)|\(srcMetaStr)|\(tgtMetaStr)|\(p150 ?? -1)|\(p4c8 ?? -1)|\(p5d0 ?? -1)|\(p630 ?? -1)|\(p670 ?? -1)"
-            text = "[Cheat] combat: param=\(hex(param)) src=\(hex(src)) tgt=\(hex(tgt)) effAtk=\(String(format: "%.2f", effAtk ?? 0)) dmg=\(String(format: "%.2f", dmg ?? 0)) mult=\(String(format: "%.4f", mult ?? 0)) phys=\(String(format: "%.2f", phys ?? 0)) tgtDef=\(String(format: "%.2f", tgtDef)) srcF=[\(srcStr)] tgtF=[\(tgtStr)] srcMeta=[\(srcMetaStr)] tgtMeta=[\(tgtMetaStr)] p150=\(String(format: "%.4f", p150 ?? 0)) p4c8=\(String(format: "%.4f", p4c8 ?? 0)) p5d0=\(String(format: "%.4f", p5d0 ?? 0)) p630=\(String(format: "%.4f", p630 ?? 0)) p670=\(String(format: "%.4f", p670 ?? 0))"
+            key = "\(hex(param))|\(hex(src))|\(hex(tgt))|\(effAtk ?? -1)|\(dmg ?? -1)|\(mult ?? -1)|\(phys ?? -1)|\(tgtDef)|\(srcFactors)|\(tgtFactors)|\(srcMetaStr)|\(tgtMetaStr)|\(p150 ?? -1)|\(p4c8 ?? -1)|\(p5d0 ?? -1)|\(p630 ?? -1)|\(p670 ?? -1)|\(detail)"
+            text = "[Cheat] combat: param=\(hex(param)) src=\(hex(src)) tgt=\(hex(tgt)) effAtk=\(String(format: "%.2f", effAtk ?? 0)) dmg=\(String(format: "%.2f", dmg ?? 0)) mult=\(String(format: "%.4f", mult ?? 0)) phys=\(String(format: "%.2f", phys ?? 0)) tgtDef=\(String(format: "%.2f", tgtDef)) srcF=[\(srcStr)] tgtF=[\(tgtStr)] srcMeta=[\(srcMetaStr)] tgtMeta=[\(tgtMetaStr)] p150=\(String(format: "%.4f", p150 ?? 0)) p4c8=\(String(format: "%.4f", p4c8 ?? 0)) p5d0=\(String(format: "%.4f", p5d0 ?? 0)) p630=\(String(format: "%.4f", p630 ?? 0)) p670=\(String(format: "%.4f", p670 ?? 0)) | \(detail)"
         }
         let now = DispatchTime.now().uptimeNanoseconds
         guard key != lastCombatDiagKey, now &- lastCombatDiagNs >= 120_000_000 else { return }
