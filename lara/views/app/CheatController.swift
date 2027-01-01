@@ -34,11 +34,17 @@ final class CheatController: ObservableObject {
     private let slotHealth: UInt64 = 241
     private let slotRedHealth: UInt64 = 242
     private let slotStamina: UInt64 = 322
+    private let slotCurHealth: UInt64 = 472
+    private let slotCurStamina: UInt64 = 477
+    private let slotMaxStamina: UInt64 = 541
     private let slotAttackAddition: UInt64 = 442
     private let slotAttackMultiplier: UInt64 = 443
     private let slotIsInvincible: UInt64 = 533
     // Pasangan current/max energy di attrSet utama. Toggle Energy akan
     // menyamakan current ke max tiap 50ms tanpa mengubah max-nya.
+    // Nama slot dari enum EArashiAttribute (index = urutan enum):
+    // BowExtraEnergy[373]/MaxBowExtraEnergy[374] dipakai bow,
+    // BowEnergy[265] tetap diisi MaxBowExtraEnergy[374] sebagai fallback.
     private let energyPairs: [(name: String, cur: UInt64, max: UInt64)] = [
         ("CommonCombatEnergy", 370, 371),
         ("UltimateAbilityEnergy", 381, 383),
@@ -49,6 +55,7 @@ final class CheatController: ObservableObject {
         ("JetGliderEnergy", 361, 362),
         ("GreatSwordEnergy", 363, 364),
         ("BowEnergy", 265, 374),
+        ("BowExtraEnergy", 373, 374),
         ("PhialEnergy", 377, 376)
     ]
     private let extraDamageAttrSlots: [UInt64] = [13, 16, 442, 443]
@@ -421,6 +428,16 @@ final class CheatController: ObservableObject {
     private func writeAttrIfNeeded(_ target: inout pa_target_t, _ attrSet: UInt64, _ slot: UInt64, _ value: Float) -> Int32 {
         if let cur = readAttr(&target, attrSet, slot) {
             let tol = max(0.01, abs(value) * 0.005)
+            if abs(cur - value) <= tol { return 0 }
+        }
+        return writeAttrRC(&target, attrSet, slot, value)
+    }
+
+    // Untuk Health/Stamina/Energy yang di-pin: toleransi ketat supaya bar
+    // tidak sempat turun 0.5% (di MaxHealth 100 itu bisa terlihat 99.5).
+    private func writePinnedAttr(_ target: inout pa_target_t, _ attrSet: UInt64, _ slot: UInt64, _ value: Float) -> Int32 {
+        if let cur = readAttr(&target, attrSet, slot) {
+            let tol = max(0.0001, abs(value) * 0.0001)
             if abs(cur - value) <= tol { return 0 }
         }
         return writeAttrRC(&target, attrSet, slot, value)
@@ -1808,8 +1825,11 @@ final class CheatController: ObservableObject {
             if writeAttrIfNeeded(&target, attrSet, slotInvincible, 1) != 0 { writeFailed = true }
             if writeAttrIfNeeded(&target, attrSet, slotIsInvincible, 1) != 0 { writeFailed = true }
             if let maxH = readAttr(&target, attrSet, slotMaxHealth), maxH.isFinite, maxH > 0 {
-                if writeAttrIfNeeded(&target, attrSet, slotHealth, maxH) != 0 { writeFailed = true }
-                if writeAttrIfNeeded(&target, attrSet, slotRedHealth, maxH) != 0 { writeFailed = true }
+                if writePinnedAttr(&target, attrSet, slotHealth, maxH) != 0 { writeFailed = true }
+                if writePinnedAttr(&target, attrSet, slotRedHealth, maxH) != 0 { writeFailed = true }
+                // CurHealth[472] adalah current health runtime yang dipakai UI/death.
+                // Ikut di-pin supaya bar tidak sempat kosong walau Health[241] sudah 100.
+                if writePinnedAttr(&target, attrSet, slotCurHealth, maxH) != 0 { writeFailed = true }
             } else {
                 writeFailed = true
             }
@@ -1817,18 +1837,29 @@ final class CheatController: ObservableObject {
 
         if unlimitedStaminaEnabled {
             // Tampilan stamina tetap normal (100/100): current selalu
-            // disamakan ke StaminaMax, max-nya tidak diubah jadi 9999.
-            if let maxSta = readAttr(&target, attrSet, slotStaminaMax), maxSta.isFinite, maxSta > 0 {
-                if writeAttrIfNeeded(&target, attrSet, slotStamina, maxSta) != 0 { writeFailed = true }
-            } else if writeAttrIfNeeded(&target, attrSet, slotStamina, 100) != 0 {
-                writeFailed = true
+            // disamakan ke max, max-nya tidak diubah jadi 9999.
+            let maxSta: Float
+            if let v = readAttr(&target, attrSet, slotStaminaMax), v.isFinite, v > 0 {
+                maxSta = v
+            } else {
+                maxSta = 100
             }
+            if writePinnedAttr(&target, attrSet, slotStamina, maxSta) != 0 { writeFailed = true }
+            // CurStamina[477]/MaxStamina[541] adalah pasangan runtime UI.
+            // Kalau MaxStamina belum terisi, pakai StaminaMax[240].
+            let curMax: Float
+            if let v = readAttr(&target, attrSet, slotMaxStamina), v.isFinite, v > 0 {
+                curMax = v
+            } else {
+                curMax = maxSta
+            }
+            if writePinnedAttr(&target, attrSet, slotCurStamina, curMax) != 0 { writeFailed = true }
         }
 
         if unlimitedEnergyEnabled {
             for pair in energyPairs {
                 guard let maxV = readAttr(&target, attrSet, pair.max), maxV.isFinite, maxV > 0 else { continue }
-                if writeAttrIfNeeded(&target, attrSet, pair.cur, maxV) != 0 { writeFailed = true }
+                if writePinnedAttr(&target, attrSet, pair.cur, maxV) != 0 { writeFailed = true }
             }
         }
 
@@ -2190,7 +2221,8 @@ final class CheatController: ObservableObject {
             let maxH = readAttr(&target, attrSet, slotMaxHealth)
             let curH = readAttr(&target, attrSet, slotHealth)
             let curRed = readAttr(&target, attrSet, slotRedHealth)
-            lines.append("step5 nilai awal Invincible[215]=\(fmt(invOld)) IsInvincible[533]=\(fmt(isInvOld)) MaxHealth[3]=\(fmt(maxH)) Health[241]=\(fmt(curH)) RedHealth[242]=\(fmt(curRed))")
+            let curRuntimeH = readAttr(&target, attrSet, slotCurHealth)
+            lines.append("step5 nilai awal Invincible[215]=\(fmt(invOld)) IsInvincible[533]=\(fmt(isInvOld)) MaxHealth[3]=\(fmt(maxH)) Health[241]=\(fmt(curH)) RedHealth[242]=\(fmt(curRed)) CurHealth[472]=\(fmt(curRuntimeH))")
 
             let snapInfo = resolveSnapshotInfo(&target, pawn: pawn)
             let snapshot = snapInfo.0
@@ -2209,9 +2241,11 @@ final class CheatController: ObservableObject {
             let backHealth = readAttr(&target, attrSet, slotHealth)
             let rcRed = targetHealth > 0 ? writeAttrRC(&target, attrSet, slotRedHealth, targetHealth) : -1
             let backRed = readAttr(&target, attrSet, slotRedHealth)
+            let rcCurH = targetHealth > 0 ? writeAttrRC(&target, attrSet, slotCurHealth, targetHealth) : -1
+            let backCurH = readAttr(&target, attrSet, slotCurHealth)
             lines.append("step6 tulis Pawn+0x260=1 rc=\(rcFlag) readback=\(flagBack)")
             lines.append("step7 tulis Invincible[215]=1 rc=\(rcInv) readback=\(fmt(backInv)); IsInvincible[533]=1 rc=\(rcIs) readback=\(fmt(backIs))")
-            lines.append("step8 tulis Health[241]=MaxHealth[3]=\(fmt(targetHealth)) rc=\(rcHealth) readback=\(fmt(backHealth)); RedHealth[242]=\(fmt(targetHealth)) rc=\(rcRed) readback=\(fmt(backRed)) (MaxHealth tidak diubah, tampilan tetap 100)")
+            lines.append("step8 tulis Health[241]=MaxHealth[3]=\(fmt(targetHealth)) rc=\(rcHealth) readback=\(fmt(backHealth)); RedHealth[242]=\(fmt(targetHealth)) rc=\(rcRed) readback=\(fmt(backRed)); CurHealth[472]=\(fmt(targetHealth)) rc=\(rcCurH) readback=\(fmt(backCurH)) (MaxHealth tidak diubah, tampilan tetap 100)")
 
             invincibleOriginal = current
             invincibleAttrOriginal = invOld
@@ -2222,8 +2256,8 @@ final class CheatController: ObservableObject {
             lastPawn = pawn
             lastAttrSet = attrSet
             let healthTol = max(0.01, abs(targetHealth) * 0.005)
-            let ok = rcFlag == 0 && flagBack == 1 && rcInv == 0 && rcIs == 0 && (backInv ?? 0) > 0 && (backIs ?? 0) > 0 && targetHealth > 0 && rcHealth == 0 && backHealth != nil && abs((backHealth ?? 0) - targetHealth) <= healthTol && rcRed == 0 && backRed != nil && abs((backRed ?? 0) - targetHealth) <= healthTol
-            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Invincible ON (Pawn+0x260=1, Invincible[215]/IsInvincible[533]=1, Health[241]/RedHealth[242]=MaxHealth[3]=\(fmt(targetHealth)) tiap 50ms, tampilan tetap 100, tidak mati)")
+            let ok = rcFlag == 0 && flagBack == 1 && rcInv == 0 && rcIs == 0 && (backInv ?? 0) > 0 && (backIs ?? 0) > 0 && targetHealth > 0 && rcHealth == 0 && backHealth != nil && abs((backHealth ?? 0) - targetHealth) <= healthTol && rcRed == 0 && backRed != nil && abs((backRed ?? 0) - targetHealth) <= healthTol && rcCurH == 0 && backCurH != nil && abs((backCurH ?? 0) - targetHealth) <= healthTol
+            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Invincible ON (Pawn+0x260=1, Invincible[215]/IsInvincible[533]=1, Health[241]/RedHealth[242]/CurHealth[472]=MaxHealth[3]=\(fmt(targetHealth)) tiap 50ms, tampilan tetap 100, tidak mati)")
         } else {
             if let o = invincibleAttrOriginal {
                 writeAttr(&target, attrSet, slotInvincible, o)
@@ -2244,9 +2278,10 @@ final class CheatController: ObservableObject {
             let curMax = readAttr(&target, attrSet, slotMaxHealth)
             let curHealth = readAttr(&target, attrSet, slotHealth)
             let curRed = readAttr(&target, attrSet, slotRedHealth)
+            let curRuntimeH = readAttr(&target, attrSet, slotCurHealth)
             lines.append("step5 restore Pawn+0x260=\(restore) rc=\(rcFlag) readback=\(flagBack)")
             lines.append("step6 restore Invincible[215]=\(fmt(backInv)) IsInvincible[533]=\(fmt(backIs))")
-            lines.append("step7 MaxHealth[3]=\(fmt(curMax)) Health[241]=\(fmt(curHealth)) RedHealth[242]=\(fmt(curRed)) dibiarkan (HP tetap, tidak di-reset saat OFF)")
+            lines.append("step7 MaxHealth[3]=\(fmt(curMax)) Health[241]=\(fmt(curHealth)) RedHealth[242]=\(fmt(curRed)) CurHealth[472]=\(fmt(curRuntimeH)) dibiarkan (HP tetap, tidak di-reset saat OFF)")
             invincibleFlagOn = false
             let ok = rcFlag == 0 && flagBack == restore
             lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Invincible OFF (HP tidak di-reset)")
@@ -2291,19 +2326,25 @@ final class CheatController: ObservableObject {
 
         let cur = readAttr(&target, attrSet, slotStamina)
         let maxV = readAttr(&target, attrSet, slotStaminaMax)
+        let curRuntime = readAttr(&target, attrSet, slotCurStamina)
+        let maxRuntime = readAttr(&target, attrSet, slotMaxStamina)
         let targetSta: Float = (maxV?.isFinite == true && (maxV ?? 0) > 0) ? (maxV ?? 100) : 100
-        lines.append("step4 baca awal Stamina[322]=\(fmt(cur)) StaminaMax[240]=\(fmt(maxV)) target tampilan=\(fmt(targetSta))")
+        let targetCurSta: Float = (maxRuntime?.isFinite == true && (maxRuntime ?? 0) > 0) ? (maxRuntime ?? targetSta) : targetSta
+        lines.append("step4 baca awal Stamina[322]=\(fmt(cur)) StaminaMax[240]=\(fmt(maxV)) CurStamina[477]=\(fmt(curRuntime)) MaxStamina[541]=\(fmt(maxRuntime)) target tampilan=\(fmt(targetSta))/\(fmt(targetCurSta))")
 
         if turningOn {
             let rcSta = writeAttrRC(&target, attrSet, slotStamina, targetSta)
             let backSta = readAttr(&target, attrSet, slotStamina)
-            lines.append("step5 tulis Stamina[322]=StaminaMax=\(fmt(targetSta)) (StaminaMax tidak diubah) rc=\(rcSta) readback=\(fmt(backSta))")
+            let rcCur = writeAttrRC(&target, attrSet, slotCurStamina, targetCurSta)
+            let backCur = readAttr(&target, attrSet, slotCurStamina)
+            lines.append("step5 tulis Stamina[322]=\(fmt(targetSta)) rc=\(rcSta) readback=\(fmt(backSta)); CurStamina[477]=\(fmt(targetCurSta)) rc=\(rcCur) readback=\(fmt(backCur)) (max tidak diubah)")
             unlimitedStaminaEnabled = true
             lastPawn = pawn
             lastAttrSet = attrSet
-            let tol = max(0.01, abs(targetSta) * 0.005)
-            let ok = rcSta == 0 && backSta != nil && abs((backSta ?? 0) - targetSta) <= tol
-            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Stamina Tak Habis ON (Stamina[322]=\(fmt(targetSta))/\(fmt(targetSta)) tiap 50ms, tampilan tetap normal)")
+            let tolSta = max(0.01, abs(targetSta) * 0.005)
+            let tolCur = max(0.01, abs(targetCurSta) * 0.005)
+            let ok = rcSta == 0 && backSta != nil && abs((backSta ?? 0) - targetSta) <= tolSta && rcCur == 0 && backCur != nil && abs((backCur ?? 0) - targetCurSta) <= tolCur
+            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Stamina Tak Habis ON (Stamina[322]/CurStamina[477]=\(fmt(targetSta))/\(fmt(targetCurSta)) tiap 50ms, tampilan tetap normal)")
         } else {
             unlimitedStaminaEnabled = false
             lines.append("step5 timer 50ms dihentikan; Stamina kembali dikelola game")

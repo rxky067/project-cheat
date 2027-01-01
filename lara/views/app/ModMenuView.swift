@@ -112,7 +112,7 @@ struct ModMenuView: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Invincible (Pawn+0x260 = 1)")
-                        Text("Pawn+260=1, Invincible[215]/IsInvincible[533]=1, Health[241]/RedHealth[242]=MaxHealth[3] (tampilan tetap 100) tiap 50ms, tidak mati.")
+                        Text("Pawn+260=1, Invincible[215]/IsInvincible[533]=1, Health[241]/RedHealth[242]/CurHealth[472]=MaxHealth[3] (tampilan tetap 100) tiap 50ms, tidak mati.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -129,7 +129,7 @@ struct ModMenuView: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Stamina Tak Habis")
-                        Text("Stamina[322] selalu diisi StaminaMax[240] tiap 50ms; tampilan tetap normal (100/100), max tidak diubah.")
+                        Text("Stamina[322] dan CurStamina[477] selalu diisi max-nya (StaminaMax[240]/MaxStamina[541]) tiap 50ms; tampilan tetap normal (100/100), max tidak diubah.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -146,7 +146,7 @@ struct ModMenuView: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Energy Tak Terbatas")
-                        Text("Current energy (CommonCombat/Ultimate/weapon/combine skill) disamakan ke max-nya tiap 50ms, bukan stamina.")
+                        Text("Current energy (CommonCombat/Ultimate/weapon/CombineSkill/BowExtraEnergy) disamakan ke max-nya tiap 50ms, bukan stamina.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -578,7 +578,7 @@ struct ModMenuView: View {
 
             func hx(_ v: UInt64) -> String { "0x" + String(v, radix: 16) }
             var lines: [String] = []
-            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=100")
+            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=101")
 
             let gworldAddr = base + 0xCE4F450
             let (gworldRaw, rcGW) = modRead64(&target, gworldAddr)
