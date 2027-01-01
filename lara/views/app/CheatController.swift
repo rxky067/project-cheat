@@ -68,6 +68,10 @@ final class CheatController: ObservableObject {
     private var gBaseAttackPctFactors: [Float] = []
     private var gBaseAttackFactorAttrSet: UInt64 = 0
     private var gAppliedDamageScale: Float = 1
+    private var gAttackComp: UInt64 = 0
+    private var gDamageParam: UInt64 = 0
+    private var lastDamageScanNs: UInt64 = 0
+    private var gImageBase: UInt64 = 0
     private var gBaseSnapshotAttack: Float = 0
     private var gSnapshotAttackValid = false
     private var lastPawn: UInt64 = 0
@@ -143,6 +147,13 @@ final class CheatController: ObservableObject {
         let (buf, rc) = modReadBulk(&target, addr, 8)
         guard rc == 0, buf.count >= 8 else { return nil }
         let v = readDoubleLE(buf, 0)
+        return v.isFinite ? v : nil
+    }
+
+    private func readFloat(_ target: inout pa_target_t, _ addr: UInt64) -> Float? {
+        let (buf, rc) = modReadBulk(&target, addr, 4)
+        guard rc == 0, buf.count >= 4 else { return nil }
+        let v = readFloatLE(buf, 0)
         return v.isFinite ? v : nil
     }
 
@@ -405,15 +416,106 @@ final class CheatController: ObservableObject {
         return (ok, detail)
     }
 
-    // Snapshot wrapper combat: +0x400 = SOURCE (player), +0x408 = TARGET (enemy).
+    // UArashiDamageComputationParameter: object dengan +0x1f28 = method
+    // (diisi 4 oleh Execute), +0x400 = SOURCE wrapper, +0x408 = TARGET wrapper.
+    private func looksLikeDamageParam(_ target: inout pa_target_t, _ p: UInt64) -> Bool {
+        guard isPtr(p) else { return false }
+        if gImageBase != 0 {
+            let (vt, rcVt) = modRead64(&target, p)
+            guard rcVt == 0, vt >= gImageBase, vt < gImageBase + 0x20000000 else { return false }
+        }
+        let (method, rcMethod) = modRead32(&target, p + 0x1F28)
+        if rcMethod == 0, method >= 1, method <= 32 { return true }
+        let (src, rcSrc) = modRead64(&target, p + 0x400)
+        let (tgt, rcTgt) = modRead64(&target, p + 0x408)
+        if rcSrc == 0, rcTgt == 0, isPtr(src), isPtr(tgt) { return true }
+        return false
+    }
+
+    // Cari object attack component di pointer langsung pawn, lalu ambil
+    // damage parameter lewat +0x5F8 (dipakai ExecuteDamage) atau +0x1F18
+    // (cache UArashiNativeAdventurerAttackComponent).
+    private func scanPawnForDamageParam(_ target: inout pa_target_t, pawn: UInt64)
+        -> (param: UInt64, attackComp: UInt64, detail: String) {
+        let total = 0x1400
+        var off = 0
+        while off < total {
+            let sz = min(0x400, total - off)
+            let (buf, rc) = modReadBulk(&target, pawn + UInt64(off), sz)
+            if rc == 0, buf.count == sz {
+                var i = 0
+                while i + 8 <= sz {
+                    let v = readU64LE(buf, i)
+                    if isPtr(v), v != pawn {
+                        if looksLikeDamageParam(&target, v) {
+                            return (v, 0, "pawn+\(hex(UInt64(off + i))) direct=\(hex(v))")
+                        }
+                        for (field, label) in [(UInt64(0x5F8), "5F8"), (UInt64(0x1F18), "1F18")] {
+                            let (p, rcP) = modRead64(&target, v + field)
+                            if rcP == 0, looksLikeDamageParam(&target, p) {
+                                return (p, v, "pawn+\(hex(UInt64(off + i))) -> \(label)=\(hex(p))")
+                            }
+                        }
+                    }
+                    i += 8
+                }
+            }
+            off += sz
+        }
+        return (0, 0, "scan pawn tidak ketemu damage param")
+    }
+
+    private func resolveDamageParamInfo(_ target: inout pa_target_t, pawn: UInt64, allowScan: Bool = true)
+        -> (param: UInt64, attackComp: UInt64, detail: String) {
+        if gDamageParam != 0, looksLikeDamageParam(&target, gDamageParam) {
+            return (gDamageParam, gAttackComp, "cache attackComp=\(hex(gAttackComp)) param=\(hex(gDamageParam))")
+        }
+        gDamageParam = 0
+        var detail = ""
+        let (a, rcA) = modRead64(&target, pawn + 0x5F8)
+        detail += "pawn+0x5F8=\(hex(a)) rc=\(rcA)"
+        if rcA == 0, isPtr(a) {
+            if looksLikeDamageParam(&target, a) {
+                gDamageParam = a
+                detail += " -> paramLangsung=\(hex(a))"
+                return (a, gAttackComp, detail)
+            }
+            for (off, label) in [(UInt64(0x5F8), "obj+0x5F8"), (UInt64(0x1F18), "obj+0x1F18")] {
+                let (p, rcP) = modRead64(&target, a + off)
+                detail += " | \(label)=\(hex(p)) rc=\(rcP)"
+                if rcP == 0, looksLikeDamageParam(&target, p) {
+                    gAttackComp = a
+                    gDamageParam = p
+                    detail += " -> PILIH param=\(hex(p))"
+                    return (p, a, detail)
+                }
+            }
+        }
+        if allowScan {
+            let now = DispatchTime.now().uptimeNanoseconds
+            if lastDamageScanNs == 0 || now &- lastDamageScanNs >= 1_000_000_000 {
+                lastDamageScanNs = now
+                let scanned = scanPawnForDamageParam(&target, pawn: pawn)
+                detail += " | scan: \(scanned.detail)"
+                if scanned.param != 0 {
+                    gAttackComp = scanned.attackComp
+                    gDamageParam = scanned.param
+                    return (scanned.param, scanned.attackComp, detail)
+                }
+            } else {
+                detail += " | scan throttle"
+            }
+        }
+        return (0, 0, detail)
+    }
+
+    // Snapshot wrapper combat: param+0x400 = SOURCE (player), +0x408 = TARGET (enemy).
     // Jangan tulis factor player ke +0x408, karena target dipakai sebagai
     // defense/pengurang di ComputeEffectiveAttack; kalau ditimpa sama dengan
     // player, damage bos jadi nol. Cuma sync wrapper source +0x400.
-    private func syncScaledSnapshot(_ target: inout pa_target_t, pawn: UInt64, scale: Float) -> Bool {
-        guard gBaseAttackFactors.count == attackFactorIndices.count else { return false }
-        let (comp, rcComp) = modRead64(&target, pawn + 0x5F8)
-        guard rcComp == 0, isPtr(comp) else { return true }
-        let (snap, rcSnap) = modRead64(&target, comp + 0x400)
+    private func syncScaledSnapshot(_ target: inout pa_target_t, param: UInt64, scale: Float) -> Bool {
+        guard gBaseAttackFactors.count == attackFactorIndices.count, param != 0 else { return true }
+        let (snap, rcSnap) = modRead64(&target, param + 0x400)
         guard rcSnap == 0, isPtr(snap) else { return true }
         var ok = true
         for (i, idx) in attackFactorIndices.enumerated() {
@@ -430,46 +532,69 @@ final class CheatController: ObservableObject {
         return ok
     }
 
-    // Diagnostic combat: log effective attack, final health loss, multiplier,
-    // factor source (indices 1..10) dan defense target (indices 11..20) saat
-    // snapshot combat aktif. Dipakai buat lihat kenapa damage bos jadi 0.
-    private func logCombatDiagnostics(_ target: inout pa_target_t, pawn: UInt64) {
-        let (comp, rcComp) = modRead64(&target, pawn + 0x5F8)
-        guard rcComp == 0, isPtr(comp) else { return }
-        let (src, rcSrc) = modRead64(&target, comp + 0x400)
-        let (tgt, rcTgt) = modRead64(&target, comp + 0x408)
-        guard rcSrc == 0, isPtr(src) else { return }
-        let effAtk = readDouble(&target, comp + 0x650)
-        let dmg = readDouble(&target, comp + 0x40)
-        let mult = readDouble(&target, comp + 0x668)
-        let phys = readDouble(&target, comp + 0x658)
-        var srcFactors: [Float] = []
-        for idx: UInt64 in 1...10 {
-            srcFactors.append(readSnapAttr(&target, src, idx) ?? 0)
-        }
-        var tgtFactors: [Float] = []
-        if rcTgt == 0, isPtr(tgt) {
-            for idx: UInt64 in 11...20 {
-                tgtFactors.append(readSnapAttr(&target, tgt, idx) ?? 0)
+    // Diagnostic combat: selalu log saat damage ON, termasuk kalau param/src
+    // masih 0, supaya kelihatan pointer mana yang belum kebentuk. Kalau sudah
+    // aktif, log effective attack, final health loss, multiplier, factor source
+    // (1..10), defense target (11..20), dan field wrapper yang dipakai formula.
+    private func logCombatDiagnostics(_ target: inout pa_target_t, param: UInt64, pawn: UInt64, detail: String) {
+        var key = ""
+        var text = ""
+        if param == 0 {
+            key = "noparam|\(hex(pawn))|\(detail)"
+            text = "[Cheat] combat: param=0 pawn=\(hex(pawn)) \(detail)"
+        } else {
+            let (src, rcSrc) = modRead64(&target, param + 0x400)
+            let (tgt, rcTgt) = modRead64(&target, param + 0x408)
+            let effAtk = readDouble(&target, param + 0x650)
+            let dmg = readDouble(&target, param + 0x40)
+            let mult = readDouble(&target, param + 0x668)
+            let phys = readDouble(&target, param + 0x658)
+            let p150 = readDouble(&target, param + 0x150)
+            let p4c8 = readDouble(&target, param + 0x4c8)
+            let p5d0 = readDouble(&target, param + 0x5d0)
+            let p630 = readDouble(&target, param + 0x630)
+            let p670 = readDouble(&target, param + 0x670)
+            var srcFactors: [Float] = []
+            var srcMeta: [Float?] = []
+            if rcSrc == 0, isPtr(src) {
+                for idx: UInt64 in 1...10 {
+                    srcFactors.append(readSnapAttr(&target, src, idx) ?? 0)
+                }
+                for off: UInt64 in [0xC8, 0xCC, 0xD0, 0xD4] {
+                    srcMeta.append(readFloat(&target, src + off))
+                }
             }
+            var tgtFactors: [Float] = []
+            var tgtMeta: [Float?] = []
+            if rcTgt == 0, isPtr(tgt) {
+                for idx: UInt64 in 11...20 {
+                    tgtFactors.append(readSnapAttr(&target, tgt, idx) ?? 0)
+                }
+                for off: UInt64 in [0xC8, 0xCC, 0xD0, 0xD4] {
+                    tgtMeta.append(readFloat(&target, tgt + off))
+                }
+            }
+            var tgtDef: Double = 0
+            if tgtFactors.count == 10 {
+                let f = tgtFactors.map { Double($0) }
+                tgtDef = (f[0] * (1 + f[5] * 1e-4)
+                          + f[1] * (1 + f[6] * 1e-4)
+                          + f[2] * (1 + f[7] * 1e-4)
+                          + f[3] * (1 + f[8] * 1e-4)
+                          + f[4]) * (1 + f[9] * 1e-4)
+            }
+            let srcStr = srcFactors.map { String(format: "%.2f", $0) }.joined(separator: ",")
+            let tgtStr = tgtFactors.map { String(format: "%.2f", $0) }.joined(separator: ",")
+            let srcMetaStr = srcMeta.map { fmt($0) }.joined(separator: ",")
+            let tgtMetaStr = tgtMeta.map { fmt($0) }.joined(separator: ",")
+            key = "\(hex(param))|\(hex(src))|\(hex(tgt))|\(effAtk ?? -1)|\(dmg ?? -1)|\(mult ?? -1)|\(phys ?? -1)|\(tgtDef)|\(srcFactors)|\(tgtFactors)|\(srcMetaStr)|\(tgtMetaStr)|\(p150 ?? -1)|\(p4c8 ?? -1)|\(p5d0 ?? -1)|\(p630 ?? -1)|\(p670 ?? -1)"
+            text = "[Cheat] combat: param=\(hex(param)) src=\(hex(src)) tgt=\(hex(tgt)) effAtk=\(String(format: "%.2f", effAtk ?? 0)) dmg=\(String(format: "%.2f", dmg ?? 0)) mult=\(String(format: "%.4f", mult ?? 0)) phys=\(String(format: "%.2f", phys ?? 0)) tgtDef=\(String(format: "%.2f", tgtDef)) srcF=[\(srcStr)] tgtF=[\(tgtStr)] srcMeta=[\(srcMetaStr)] tgtMeta=[\(tgtMetaStr)] p150=\(String(format: "%.4f", p150 ?? 0)) p4c8=\(String(format: "%.4f", p4c8 ?? 0)) p5d0=\(String(format: "%.4f", p5d0 ?? 0)) p630=\(String(format: "%.4f", p630 ?? 0)) p670=\(String(format: "%.4f", p670 ?? 0))"
         }
-        var tgtDef: Double = 0
-        if tgtFactors.count == 10 {
-            let f = tgtFactors.map { Double($0) }
-            tgtDef = (f[0] * (1 + f[5] * 1e-4)
-                      + f[1] * (1 + f[6] * 1e-4)
-                      + f[2] * (1 + f[7] * 1e-4)
-                      + f[3] * (1 + f[8] * 1e-4)
-                      + f[4]) * (1 + f[9] * 1e-4)
-        }
-        let key = "\(hex(comp))|\(effAtk ?? -1)|\(dmg ?? -1)|\(mult ?? -1)|\(phys ?? -1)|\(tgtDef)|\(srcFactors)|\(tgtFactors)"
         let now = DispatchTime.now().uptimeNanoseconds
         guard key != lastCombatDiagKey, now &- lastCombatDiagNs >= 120_000_000 else { return }
         lastCombatDiagKey = key
         lastCombatDiagNs = now
-        let srcStr = srcFactors.map { String(format: "%.2f", $0) }.joined(separator: ",")
-        let tgtStr = tgtFactors.map { String(format: "%.2f", $0) }.joined(separator: ",")
-        setStatus("[Cheat] combat: effAtk=\(String(format: "%.2f", effAtk ?? 0)) dmg=\(String(format: "%.2f", dmg ?? 0)) mult=\(String(format: "%.4f", mult ?? 0)) phys=\(String(format: "%.2f", phys ?? 0)) tgtDef=\(String(format: "%.2f", tgtDef)) srcF=[\(srcStr)] tgtF=[\(tgtStr)] src=\(hex(src)) tgt=\(hex(tgt))")
+        setStatus(text)
     }
 
     private func logApplyErrorOnce(_ text: String) {
@@ -604,7 +729,14 @@ final class CheatController: ObservableObject {
                 captureInvincibleOriginals(&target, pawn: pawn, attrSet: attrSet)
             }
             var snapForLog: UInt64 = 0
+            var paramForLog: UInt64 = 0
+            var attackForLog: UInt64 = 0
             if damage2xEnabled {
+                gDamageParam = 0
+                gAttackComp = 0
+                let dp = resolveDamageParamInfo(&target, pawn: pawn)
+                paramForLog = dp.param
+                attackForLog = dp.attackComp
                 let snapshot = resolveSnapshot(&target, pawn: pawn)
                 snapForLog = snapshot
                 captureDamageBase(&target, attrSet: attrSet, snapshot: snapshot)
@@ -613,7 +745,7 @@ final class CheatController: ObservableObject {
             let reAtk = min(gBaseAttack * reScale, maxDamageValue)
             let baseFactorSum = gBaseAttackFactors.reduce(0, +)
             let rawFactorSum = gBaseAttackFactorsRaw.reduce(0, +)
-            setStatus("[Cheat] reacquire setelah loading: pawn \(hex(oldPawn)) -> \(hex(pawn)), attrSet \(hex(oldAttrSet)) -> \(hex(attrSet)); baseAttack=\(fmt(gBaseAttack)) rawFactorSum=\(fmt(rawFactorSum)) usedFactorSum=\(fmt(baseFactorSum)) scale=\(fmt(reScale)) scaledAttack=\(fmt(reAtk)) snapshot=\(hex(snapForLog)); cheat diaktifkan ulang")
+            setStatus("[Cheat] reacquire setelah loading: pawn \(hex(oldPawn)) -> \(hex(pawn)), attrSet \(hex(oldAttrSet)) -> \(hex(attrSet)); baseAttack=\(fmt(gBaseAttack)) rawFactorSum=\(fmt(rawFactorSum)) usedFactorSum=\(fmt(baseFactorSum)) scale=\(fmt(reScale)) scaledAttack=\(fmt(reAtk)) attackComp=\(hex(attackForLog)) param=\(hex(paramForLog)) snapshot=\(hex(snapForLog)); cheat diaktifkan ulang")
         } else if lastPawn == 0 {
             lastPawn = pawn
             lastAttrSet = attrSet
@@ -655,8 +787,9 @@ final class CheatController: ObservableObject {
             gAppliedDamageScale = scale
             let scaledAttack = min(gBaseAttack * scale, maxDamageValue)
             if writeAttrRC(&target, attrSet, slotAttack, scaledAttack) != 0 { writeFailed = true }
-            if !syncScaledSnapshot(&target, pawn: pawn, scale: scale) { writeFailed = true }
-            logCombatDiagnostics(&target, pawn: pawn)
+            let dp = resolveDamageParamInfo(&target, pawn: pawn)
+            if !syncScaledSnapshot(&target, param: dp.param, scale: scale) { writeFailed = true }
+            logCombatDiagnostics(&target, param: dp.param, pawn: pawn, detail: dp.detail)
         }
 
         if writeFailed {
@@ -665,6 +798,8 @@ final class CheatController: ObservableObject {
             lastAttrSet = 0
             pendingPawn = 0
             pendingAttrSet = 0
+            gDamageParam = 0
+            gAttackComp = 0
             logApplyErrorOnce("write cheat gagal saat transisi; tunggu reacquire pawn/attrSet")
         }
     }
@@ -794,11 +929,11 @@ final class CheatController: ObservableObject {
     }
 
     private func resolveSnapshotInfo(_ target: inout pa_target_t, pawn: UInt64) -> (UInt64, String) {
-        let (comp, rc1) = modRead64(&target, pawn + 0x5F8)
-        var detail = "pawn+0x5F8=\(hex(comp)) rc=\(rc1)"
-        if rc1 == 0, isPtr(comp) {
-            let (snap, rc2) = modRead64(&target, comp + 0x400)
-            detail += " -> comp+0x400=\(hex(snap)) rc=\(rc2)"
+        let dp = resolveDamageParamInfo(&target, pawn: pawn)
+        var detail = "attackComp=\(hex(dp.attackComp)) param=\(hex(dp.param)) [\(dp.detail)]"
+        if dp.param != 0 {
+            let (snap, rc2) = modRead64(&target, dp.param + 0x400)
+            detail += " -> param+0x400=\(hex(snap)) rc=\(rc2)"
             if rc2 == 0, isPtr(snap) { return (snap, detail) }
         }
         return (0, detail)
@@ -826,6 +961,7 @@ final class CheatController: ObservableObject {
             setStatus("[Cheat] Image \(gameImageName) tidak ditemukan rc=\(rcFind)")
             return nil
         }
+        gImageBase = base
         return (target, base)
     }
 
@@ -847,6 +983,7 @@ final class CheatController: ObservableObject {
         guard rcFind == 0, base != 0 else {
             return (target, 0, 0, step, "image \(gameImageName) tidak ditemukan rc=\(rcFind)")
         }
+        gImageBase = base
         return (target, base, size, step, nil)
     }
 
@@ -1242,6 +1379,8 @@ final class CheatController: ObservableObject {
             gBaseAttackPctFactors = []
             gBaseAttackFactorAttrSet = 0
             gAppliedDamageScale = 1
+            gDamageParam = 0
+            gAttackComp = 0
             let ok = rcAttr == 0 && factorRestore.0
             lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(multiplier) OFF (factor array + Attack[1] dipulihkan)")
         }
