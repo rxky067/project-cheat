@@ -1201,25 +1201,33 @@ final class CheatController: ObservableObject {
     // Validasi ketat: pointer attrSet yang setengah jadi setelah loading bisa
     // menunjuk objek lain yang kebetulan punya 1 float kecil > 0. Wajib punya
     // MaxHealth, Attack, dan StaminaMax yang masuk akal sekaligus.
-    private func attrSetUsable(_ target: inout pa_target_t, _ attrSet: UInt64) -> Bool {
-        guard isPtr(attrSet), !isInGameImage(attrSet) else { return false }
+    private func attrSetUsability(_ target: inout pa_target_t, _ attrSet: UInt64) -> (Bool, String) {
+        guard isPtr(attrSet), !isInGameImage(attrSet) else {
+            return (false, "bukan heap ptr valid")
+        }
         // attrSet kadang ketemu sama persis dengan alamat pawn saat scan;
         // itu false positive dari loading, jangan dipakai.
-        guard let maxH = readAttr(&target, attrSet, slotMaxHealth),
-              maxH.isFinite, maxH >= 1, maxH <= 100_000_000 else { return false }
+        let maxH = readAttr(&target, attrSet, slotMaxHealth)
+        guard let maxH, maxH.isFinite, maxH >= 1, maxH <= 100_000_000 else {
+            return (false, "MaxHealth=\(fmt(maxH))")
+        }
         // Attack[1] bisa sudah discale cheat sampai cap 2.000.000.000;
         // jangan tolak attrSet yang valid cuma karena nilainya sudah besar.
-        guard let atk = readAttr(&target, attrSet, slotAttack),
-              atk.isFinite, atk >= 1, atk <= maxDamageValue * 1.01 else { return false }
-        guard let sta = readAttr(&target, attrSet, slotStaminaMax),
-              sta.isFinite, sta >= 1, sta <= 10_000_000 else { return false }
-        // Factor array ikut divalidasi supaya object random yang kebetulan
-        // punya 3 float slot bukan dianggap attrSet.
-        for idx: UInt64 in 1...10 {
-            guard let f = readFactor(&target, attrSet, idx),
-                  f.isFinite, abs(f) <= 1_000_000_000_000 else { return false }
+        let atk = readAttr(&target, attrSet, slotAttack)
+        guard let atk, atk.isFinite, atk >= 1, atk <= maxDamageValue * 1.01 else {
+            return (false, "Attack=\(fmt(atk))")
         }
-        return true
+        let sta = readAttr(&target, attrSet, slotStaminaMax)
+        guard let sta, sta.isFinite, sta >= 1, sta <= 10_000_000 else {
+            return (false, "StaminaMax=\(fmt(sta))")
+        }
+        // Factor array sengaja TIDAK diwajibkan di sini: di mode Challenge
+        // factor array bisa masih 0 / belum terisi sampai mode siap.
+        return (true, "ok maxH=\(fmt(maxH)) atk=\(fmt(atk)) sta=\(fmt(sta))")
+    }
+
+    private func attrSetUsable(_ target: inout pa_target_t, _ attrSet: UInt64) -> Bool {
+        attrSetUsability(&target, attrSet).0
     }
 
     private func resolveAttrSetInfo(_ target: inout pa_target_t, pawn: UInt64, allowScan: Bool = true) -> (UInt64, String) {
@@ -1238,10 +1246,15 @@ final class CheatController: ObservableObject {
         if rc3 == 0, isPtr(a2), a2 != pawn, !candidates.contains(where: { $0.0 == a2 }) {
             candidates.append((a2, "pawn+0xD8"))
         }
+        var rejectDetail = ""
         for (addr, label) in candidates {
-            if attrSetUsable(&target, addr) {
+            let chk = attrSetUsability(&target, addr)
+            if chk.0 {
                 detail += " | PILIH \(label)=\(hex(addr))"
                 return (addr, detail)
+            }
+            if rejectDetail.isEmpty {
+                rejectDetail = " ; tolak \(label)=\(hex(addr)) \(chk.1)"
             }
         }
         // Kalau komponen attribute sudah ada tapi attrSet-nya belum siap,
@@ -1249,7 +1262,7 @@ final class CheatController: ObservableObject {
         // di-replace game saat masuk mode baru. Tunggu retry tick berikutnya.
         if compReady {
             if let first = candidates.first {
-                detail += " | kandidat \(first.1)=\(hex(first.0)) belum lolos validasi (tunggu retry)"
+                detail += " | kandidat \(first.1)=\(hex(first.0)) belum lolos validasi (tunggu retry)\(rejectDetail)"
             } else {
                 detail += " | comp ada tapi comp+0xD8 belum siap (tunggu retry)"
             }
@@ -1270,7 +1283,7 @@ final class CheatController: ObservableObject {
             detail += " | scan throttle"
         }
         if let first = candidates.first {
-            detail += " | kandidat \(first.1)=\(hex(first.0)) belum lolos validasi (tunggu retry)"
+            detail += " | kandidat \(first.1)=\(hex(first.0)) belum lolos validasi (tunggu retry)\(rejectDetail)"
         } else {
             detail += " | tidak ada kandidat attrSet"
         }
