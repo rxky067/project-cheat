@@ -32,7 +32,13 @@ final class CheatController: ObservableObject {
     private let slotStaminaMax: UInt64 = 240
     private let slotHealth: UInt64 = 241
     private let slotStamina: UInt64 = 322
+    private let slotAttackAddition: UInt64 = 442
+    private let slotAttackMultiplier: UInt64 = 443
     private let slotIsInvincible: UInt64 = 533
+    private let extraDamageAttrSlots: [UInt64] = [13, 16, 442, 443]
+    // Faktor pengali extra attr dibatasi 16x; effective attack utama dibagi
+    // budget ini supaya gabungan primary + extra attr tetap <= maxDamageValue.
+    private let maxExtraDamageFactor: Float = 16
     // Effective attack dibatasi 1 miliar supaya setelah dikali multiplier
     // skill game, final damage tetap di bawah 2 miliar dan tidak overflow
     // (x5.000.000 yang mentok 2 miliar bikin damage harder hunt tidak keluar).
@@ -43,6 +49,7 @@ final class CheatController: ObservableObject {
     // 5 = AttackBonus. Combat damage snapshot copies these factors, not attrSet Attack[1].
     private let factorArrayOffset: UInt64 = 0x3F0
     private let attackFactorIndices: [UInt64] = [1, 2, 3, 4, 5]
+    private let attackPctFactorIndices: [UInt64] = [6, 7, 8, 9, 10]
 
     private let queue = DispatchQueue(label: "com.roooot.lara.cheat")
     private let pauseLock = NSLock()
@@ -69,6 +76,21 @@ final class CheatController: ObservableObject {
     private var gBaseAttackFactorsFallback = false
     private var gBaseAttackPctFactors: [Float] = []
     private var gBaseAttackFactorAttrSet: UInt64 = 0
+    private var gBaseDamageExtraAttrs: [UInt64: Float] = [:]
+    private var gBaseDamageExtraAttrSet: UInt64 = 0
+    private var gDamageExtraApplied = false
+    private var gExtraFactorBudget: Float = 1
+    private var gDamageAttrScanAttrSet: UInt64 = 0
+    private var gDamageAttrScanNs: UInt64 = 0
+    private var gDamageAttrScanDetail = ""
+
+    private struct SecondaryAttrBase {
+        let tag: String
+        let baseAttack: Float
+        let rawFactors: [Float]
+        let extras: [UInt64: Float]
+    }
+    private var gSecondaryAttrBases: [UInt64: SecondaryAttrBase] = [:]
     private var gAppliedDamageScale: Float = 1
     private var gAttackComp: UInt64 = 0
     private var gDamageParam: UInt64 = 0
@@ -267,6 +289,14 @@ final class CheatController: ObservableObject {
         gBaseAttackFactorsFallback = false
         gBaseAttackPctFactors = []
         gBaseAttackFactorAttrSet = 0
+        gBaseDamageExtraAttrs = [:]
+        gBaseDamageExtraAttrSet = 0
+        gDamageExtraApplied = false
+        gExtraFactorBudget = 1
+        gDamageAttrScanAttrSet = 0
+        gDamageAttrScanNs = 0
+        gDamageAttrScanDetail = ""
+        gSecondaryAttrBases = [:]
         gAppliedDamageScale = 1
         gAttackComp = 0
         gDamageParam = 0
@@ -438,17 +468,34 @@ final class CheatController: ObservableObject {
         return (true, detail)
     }
 
+    private func extraFactorBudget(for multiplier: Int) -> Float {
+        guard gBaseAttackFactorsFallback else { return 1 }
+        return min(Float(max(1, multiplier)), maxExtraDamageFactor)
+    }
+
+    private func currentAttackCap(extraFactor: Float? = nil) -> Float {
+        guard gBaseAttackFactorsFallback else { return maxDamageValue }
+        let ef = max(1, extraFactor ?? gExtraFactorBudget)
+        // Primary + semua secondary attrSet dibagi rata supaya total budget <= maxDamageValue.
+        let targets = Float(max(1, 1 + gSecondaryAttrBases.count))
+        return maxDamageValue / (ef * targets)
+    }
+
     // Skala efektif yang sama dipakai untuk factor F1..F5 dan Attack[1].
     // Hitung effective attack persis seperti formula game (F1..F4 pakai
     // percentage F6..F9, +F5, lalu dikali (1 + F10*0.0001)), lalu turunkan
     // scale supaya effective attack / Attack[1] tetap <= 2.000.000.000.
+    // Di mode fallback Challenge, sebagian budget dialokasikan ke extra attr.
     private func effectiveDamageScale(for multiplier: Int) -> Float {
         let requested = Float(max(1, multiplier))
+        let ef = extraFactorBudget(for: multiplier)
+        gExtraFactorBudget = ef
+        let attackCap = currentAttackCap(extraFactor: ef)
         var scale = requested
         if gBaseAttackFactors.count == attackFactorIndices.count {
             let baseSum = gBaseAttackFactors.reduce(0, +)
             if baseSum > 0 {
-                scale = min(scale, maxDamageValue / baseSum)
+                scale = min(scale, attackCap / baseSum)
             }
             if gBaseAttackPctFactors.count == 5 {
                 let f = gBaseAttackFactors
@@ -461,12 +508,12 @@ final class CheatController: ObservableObject {
                 let overall = max(0.0001, 1 + p[4] * 0.0001)
                 let baseEffective = weighted * overall
                 if baseEffective > 0 {
-                    scale = min(scale, maxDamageValue / baseEffective)
+                    scale = min(scale, attackCap / baseEffective)
                 }
             }
         }
         if gBaseAttack > 0 {
-            scale = min(scale, maxDamageValue / gBaseAttack)
+            scale = min(scale, attackCap / gBaseAttack)
         }
         return max(0, scale)
     }
@@ -476,12 +523,13 @@ final class CheatController: ObservableObject {
             return (false, "base factor belum ada / attrSet berubah")
         }
         let scale = effectiveDamageScale(for: multiplier)
+        let attackCap = currentAttackCap()
         gAppliedDamageScale = scale
         var ok = true
-        var detail = "scale=\(fmt(scale)) (req x\(multiplier), cap \(fmt(maxDamageValue))) "
+        var detail = "scale=\(fmt(scale)) (req x\(multiplier), cap \(fmt(attackCap)), extraBudget=\(fmt(gExtraFactorBudget))) "
         for (i, idx) in attackFactorIndices.enumerated() {
             let base = gBaseAttackFactors[i]
-            let targetVal = min(base * scale, maxDamageValue)
+            let targetVal = min(base * scale, attackCap)
             let tol = max(0.01, abs(targetVal) * 0.005)
             let (cur, rcCur) = readFactorRC(&target, attrSet, idx)
             if rcCur == 0, let cur, abs(cur - targetVal) <= tol {
@@ -541,6 +589,431 @@ final class CheatController: ObservableObject {
             detail += "F\(idx)->\(fmt(base)) rc=\(rc) back=\(fmt(back)); "
         }
         return (ok, detail)
+    }
+
+    private func extraAttrScaledValue(slot: UInt64, base: Float, baseAttack: Float, scale: Float, extraFactor: Float, cap: Float) -> Float {
+        let ef = max(1, extraFactor)
+        let perAttr = powf(ef, 0.25)
+        switch slot {
+        case slotPhysDamagePct, slotDamagePct:
+            let curMult = max(0, 100 + base)
+            let target = curMult * perAttr - 100
+            if target > base {
+                return min(target, max(1_000_000, base))
+            }
+            return base
+        case slotAttackAddition:
+            let add = min(max(0, baseAttack * max(0, scale - 1)), max(0, cap * (perAttr - 1)))
+            return base + add
+        case slotAttackMultiplier:
+            // 0 = belum aktif / nonaktif, jangan diubah jadi angka random.
+            if base > 0 {
+                return min(base * perAttr, max(1_000_000, base))
+            }
+            return base
+        default:
+            return base
+        }
+    }
+
+    private func captureExtraAttrsAt(_ target: inout pa_target_t, attrSet: UInt64) -> (Bool, String, [UInt64: Float]) {
+        var base: [UInt64: Float] = [:]
+        var detail = ""
+        for slot in extraDamageAttrSlots {
+            let (v, rc) = readAttrRC(&target, attrSet, slot)
+            guard rc == 0, let v, v.isFinite, abs(v) <= maxDamageValue else {
+                return (false, detail + "A\(slot)=GAGAL rc=\(rc) val=\(fmt(v)); ", [:])
+            }
+            base[slot] = v
+            detail += "A\(slot)=\(fmt(v)) "
+        }
+        return (true, detail, base)
+    }
+
+    private func writeExtraAttrsAt(_ target: inout pa_target_t, attrSet: UInt64, baseExtras: [UInt64: Float], baseAttack: Float, scale: Float, extraFactor: Float) -> (Bool, String) {
+        guard baseExtras.count == extraDamageAttrSlots.count else {
+            return (false, "base extra attr belum ada")
+        }
+        let ef = max(1, extraFactor)
+        let cap = currentAttackCap(extraFactor: ef)
+        var ok = true
+        var detail = ""
+        for slot in extraDamageAttrSlots {
+            guard let base = baseExtras[slot] else {
+                ok = false
+                detail += "A\(slot)=noBase; "
+                continue
+            }
+            let targetVal = extraAttrScaledValue(slot: slot, base: base, baseAttack: baseAttack, scale: scale, extraFactor: ef, cap: cap)
+            let tol = max(0.01, abs(targetVal) * 0.005)
+            if let cur = readAttr(&target, attrSet, slot), cur.isFinite, abs(cur - targetVal) <= tol {
+                detail += "A\(slot) sudah \(fmt(cur)); "
+                continue
+            }
+            let rc = writeAttrRC(&target, attrSet, slot, targetVal)
+            let back = readAttr(&target, attrSet, slot)
+            let good = rc == 0 && back != nil && back!.isFinite && abs((back ?? 0) - targetVal) <= tol
+            if !good { ok = false }
+            detail += "A\(slot) \(fmt(base))->\(fmt(targetVal)) rc=\(rc) back=\(fmt(back)); "
+        }
+        return (ok, detail)
+    }
+
+    private func restoreExtraAttrsAt(_ target: inout pa_target_t, attrSet: UInt64, baseExtras: [UInt64: Float]) -> (Bool, String) {
+        guard baseExtras.count == extraDamageAttrSlots.count else {
+            return (false, "base extra attr tidak tersimpan")
+        }
+        var ok = true
+        var detail = ""
+        for slot in extraDamageAttrSlots {
+            guard let base = baseExtras[slot] else {
+                ok = false
+                continue
+            }
+            let tol = max(0.01, abs(base) * 0.005)
+            if let cur = readAttr(&target, attrSet, slot), cur.isFinite, abs(cur - base) <= tol {
+                detail += "A\(slot) sudah \(fmt(cur)); "
+                continue
+            }
+            let rc = writeAttrRC(&target, attrSet, slot, base)
+            let back = readAttr(&target, attrSet, slot)
+            let good = rc == 0 && back != nil && back!.isFinite && abs((back ?? 0) - base) <= tol
+            if !good { ok = false }
+            detail += "A\(slot)->\(fmt(base)) rc=\(rc) back=\(fmt(back)); "
+        }
+        return (ok, detail)
+    }
+
+    private func captureDamageExtraAttrs(_ target: inout pa_target_t, attrSet: UInt64) -> (Bool, String) {
+        let cap = captureExtraAttrsAt(&target, attrSet: attrSet)
+        if cap.0 {
+            gBaseDamageExtraAttrs = cap.2
+            gBaseDamageExtraAttrSet = attrSet
+        }
+        return (cap.0, cap.1)
+    }
+
+    private func writeScaledExtraDamageAttrs(_ target: inout pa_target_t, attrSet: UInt64, scale: Float, extraFactor: Float) -> (Bool, String) {
+        guard gBaseDamageExtraAttrSet == attrSet else {
+            return (false, "base extra attr attrSet berubah")
+        }
+        let res = writeExtraAttrsAt(&target, attrSet: attrSet, baseExtras: gBaseDamageExtraAttrs, baseAttack: gBaseAttack, scale: scale, extraFactor: extraFactor)
+        if res.0 { gDamageExtraApplied = true }
+        return res
+    }
+
+    private func restoreDamageExtraAttrs(_ target: inout pa_target_t, attrSet: UInt64) -> (Bool, String) {
+        guard gBaseDamageExtraAttrSet == attrSet, gBaseDamageExtraAttrs.count == extraDamageAttrSlots.count else {
+            return (false, "base extra attr tidak ada / attrSet berubah")
+        }
+        let res = restoreExtraAttrsAt(&target, attrSet: attrSet, baseExtras: gBaseDamageExtraAttrs)
+        if res.0 { gDamageExtraApplied = false }
+        return res
+    }
+
+    private func captureSecondaryAttrState(_ target: inout pa_target_t, _ addr: UInt64, tag: String) -> (SecondaryAttrBase?, String) {
+        guard isPtr(addr), !isInGameImage(addr) else { return (nil, "bukan heap ptr") }
+        let (vt, rcVt) = modRead64(&target, addr)
+        guard rcVt == 0, isInGameImage(vt) else { return (nil, "vtable bukan image rc=\(rcVt) vt=\(hex(vt))") }
+        let (atk, rcAtk) = readAttrRC(&target, addr, slotAttack)
+        guard rcAtk == 0, let atk, atk.isFinite, atk >= 1, atk <= maxDamageValue * 2 else {
+            return (nil, "Attack tidak valid rc=\(rcAtk) val=\(fmt(atk))")
+        }
+        let maxH = readAttr(&target, addr, slotMaxHealth)
+        guard let maxH, maxH.isFinite, maxH >= 1, maxH <= 100_000_000 else {
+            return (nil, "MaxHealth tidak valid val=\(fmt(maxH))")
+        }
+        let sta = readAttr(&target, addr, slotStaminaMax)
+        guard let sta, sta.isFinite, sta >= 1, sta <= 10_000_000 else {
+            return (nil, "StaminaMax tidak valid val=\(fmt(sta))")
+        }
+        var raw: [Float] = []
+        for idx in attackFactorIndices {
+            guard let v = readFactor(&target, addr, idx), v.isFinite, abs(v) <= maxDamageValue * 2 else {
+                return (nil, "factor F\(idx) tidak valid val=\(fmt(readFactor(&target, addr, idx)))")
+            }
+            raw.append(v)
+        }
+        let rawSum = raw.reduce(0, +)
+        guard rawSum > 0.0001 else { return (nil, "factorSum=\(fmt(rawSum)) nol") }
+        let extra = captureExtraAttrsAt(&target, attrSet: addr)
+        guard extra.0 else { return (nil, "extra attr gagal: \(extra.1)") }
+        let state = SecondaryAttrBase(tag: tag, baseAttack: atk, rawFactors: raw, extras: extra.2)
+        let info = "atk=\(fmt(atk)) maxH=\(fmt(maxH)) sta=\(fmt(sta)) F=[\(raw.map { fmt($0) }.joined(separator: ","))]"
+        return (state, info)
+    }
+
+    private func secondaryAttrAlive(_ target: inout pa_target_t, _ addr: UInt64) -> Bool {
+        guard isPtr(addr), !isInGameImage(addr) else { return false }
+        let (vt, rcVt) = modRead64(&target, addr)
+        guard rcVt == 0, isInGameImage(vt) else { return false }
+        if gBaseDamageExtraAttrSet != 0, isPtr(gBaseDamageExtraAttrSet), !isInGameImage(gBaseDamageExtraAttrSet) {
+            let (pvt, rcPvt) = modRead64(&target, gBaseDamageExtraAttrSet)
+            if rcPvt == 0, isInGameImage(pvt), vt != pvt { return false }
+        }
+        let (atk, rcAtk) = readAttrRC(&target, addr, slotAttack)
+        guard rcAtk == 0, let atk, atk.isFinite, atk >= 1, atk <= maxDamageValue * 2 else { return false }
+        let maxH = readAttr(&target, addr, slotMaxHealth)
+        guard let maxH, maxH.isFinite, maxH >= 1, maxH <= 100_000_000 else { return false }
+        let sta = readAttr(&target, addr, slotStaminaMax)
+        guard let sta, sta.isFinite, sta >= 1, sta <= 10_000_000 else { return false }
+        return true
+    }
+
+    private func writeSecondaryAttrState(_ target: inout pa_target_t, attrSet: UInt64, state: SecondaryAttrBase, scale: Float, extraFactor: Float) -> (Bool, String) {
+        guard secondaryAttrAlive(&target, attrSet) else {
+            return (false, "sec[\(state.tag)] \(hex(attrSet)) sudah mati/invalid, skip write")
+        }
+        let ef = max(1, extraFactor)
+        let cap = currentAttackCap(extraFactor: ef)
+        var ok = true
+        var detail = "sec[\(state.tag)] "
+        for (i, idx) in attackFactorIndices.enumerated() {
+            let targetVal = min(state.rawFactors[i] * scale, cap)
+            let tol = max(0.01, abs(targetVal) * 0.005)
+            if let cur = readFactor(&target, attrSet, idx), cur.isFinite, abs(cur - targetVal) <= tol {
+                detail += "F\(idx) sudah \(fmt(cur)); "
+                continue
+            }
+            let rc = writeFactorRC(&target, attrSet, idx, targetVal)
+            let back = readFactor(&target, attrSet, idx)
+            let good = rc == 0 && back != nil && abs((back ?? 0) - targetVal) <= tol
+            if !good { ok = false }
+            detail += "F\(idx) \(fmt(state.rawFactors[i]))x\(fmt(scale))=\(fmt(targetVal)) rc=\(rc) back=\(fmt(back)); "
+        }
+        let scaledAtk = min(state.baseAttack * scale, cap)
+        if writeAttrIfNeeded(&target, attrSet, slotAttack, scaledAtk) != 0 { ok = false }
+        detail += "Atk=\(fmt(scaledAtk)); "
+        let ex = writeExtraAttrsAt(&target, attrSet: attrSet, baseExtras: state.extras, baseAttack: state.baseAttack, scale: scale, extraFactor: ef)
+        if !ex.0 { ok = false }
+        detail += ex.1
+        return (ok, detail)
+    }
+
+    private func restoreSecondaryAttrState(_ target: inout pa_target_t, attrSet: UInt64, state: SecondaryAttrBase) -> (Bool, String) {
+        guard secondaryAttrAlive(&target, attrSet) else {
+            return (false, "sec[\(state.tag)] \(hex(attrSet)) sudah mati/invalid, skip restore")
+        }
+        var ok = true
+        var detail = "sec[\(state.tag)] "
+        for (i, idx) in attackFactorIndices.enumerated() {
+            let want = state.rawFactors[i]
+            let tol = max(0.01, abs(want) * 0.005)
+            if let cur = readFactor(&target, attrSet, idx), cur.isFinite, abs(cur - want) <= tol {
+                detail += "F\(idx) sudah \(fmt(cur)); "
+                continue
+            }
+            let rc = writeFactorRC(&target, attrSet, idx, want)
+            let back = readFactor(&target, attrSet, idx)
+            let good = rc == 0 && back != nil && abs((back ?? 0) - want) <= tol
+            if !good { ok = false }
+            detail += "F\(idx)->\(fmt(want)) rc=\(rc) back=\(fmt(back)); "
+        }
+        if writeAttrIfNeeded(&target, attrSet, slotAttack, state.baseAttack) != 0 { ok = false }
+        detail += "Atk->\(fmt(state.baseAttack)); "
+        let ex = restoreExtraAttrsAt(&target, attrSet: attrSet, baseExtras: state.extras)
+        if !ex.0 { ok = false }
+        detail += ex.1
+        return (ok, detail)
+    }
+
+    private func scanSecondaryAttrSets(_ target: inout pa_target_t, pawn: UInt64, primaryAttrSet: UInt64) -> String {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let rescanDue = gDamageAttrScanAttrSet != primaryAttrSet || (gSecondaryAttrBases.isEmpty && now &- gDamageAttrScanNs >= 5_000_000_000)
+        if !rescanDue {
+            return gDamageAttrScanDetail.isEmpty ? "secondary scan cached" : gDamageAttrScanDetail
+        }
+        gDamageAttrScanAttrSet = primaryAttrSet
+        gDamageAttrScanNs = now
+        let base = gImageBase
+        let (primaryVt, rcPrimaryVt) = modRead64(&target, primaryAttrSet)
+        let primaryVtValid = rcPrimaryVt == 0 && isInGameImage(primaryVt)
+        var found: [(UInt64, SecondaryAttrBase)] = []
+        var seen = Set<UInt64>()
+        var ptrCount = 0
+        var rejectCount = 0
+        var sampleRejects: [String] = []
+
+        func resolveObjRef(_ handleAddr: UInt64) -> UInt64 {
+            let (h0, rc0) = modRead32(&target, handleAddr)
+            let (serial, rc1) = modRead32(&target, handleAddr + 4)
+            guard rc0 == 0, rc1 == 0, serial != 0, (h0 & 0x8000_0000) == 0 else { return 0 }
+            let (cnt, rcC) = modRead32(&target, base + 0xCE08000 + 0x5DC)
+            guard rcC == 0, h0 < cnt else { return 0 }
+            let (arr, rcA) = modRead64(&target, base + 0xCE08000 + 0x5C8)
+            guard rcA == 0, isPtr(arr) else { return 0 }
+            let (chunk, rcCh) = modRead64(&target, arr + UInt64(h0 >> 16) * 8)
+            guard rcCh == 0, isPtr(chunk) else { return 0 }
+            let ent = chunk + UInt64(h0 & 0xFFFF) * 0x18
+            let (flags, rcF) = modRead32(&target, ent + 8)
+            let (ser2, rcS2) = modRead32(&target, ent + 0x10)
+            guard rcF == 0, rcS2 == 0, (flags & 0x1020_0000) == 0, ser2 == serial else { return 0 }
+            let (obj, rcO) = modRead64(&target, ent)
+            return rcO == 0 ? obj : 0
+        }
+        func consider(_ v: UInt64, _ tag: String) {
+            guard found.count < 3, isPtr(v), v != primaryAttrSet, v != pawn, !seen.contains(v), !isInGameImage(v) else { return }
+            seen.insert(v)
+            if primaryVtValid {
+                let (vt, rcVt) = modRead64(&target, v)
+                guard rcVt == 0, vt == primaryVt else {
+                    rejectCount += 1
+                    if sampleRejects.count < 3 {
+                        sampleRejects.append("\(tag)=\(hex(v)) vtable beda vt=\(hex(vt))")
+                    }
+                    return
+                }
+            }
+            let chk = captureSecondaryAttrState(&target, v, tag: tag)
+            if let st = chk.0 {
+                found.append((v, st))
+            } else {
+                rejectCount += 1
+                if sampleRejects.count < 3, !chk.1.isEmpty {
+                    sampleRejects.append("\(tag)=\(hex(v)) \(chk.1)")
+                }
+            }
+        }
+        func scanObject(_ obj: UInt64, _ label: String, _ range: Int) {
+            guard obj != 0 else { return }
+            var off = 0
+            var localPtrs = 0
+            while off < range, localPtrs < 120, found.count < 3 {
+                let sz = min(0x400, range - off)
+                let (buf, rc) = modReadBulk(&target, obj + UInt64(off), sz)
+                if rc == 0, buf.count == sz {
+                    var i = 0
+                    while i + 8 <= sz, localPtrs < 120, found.count < 3 {
+                        let v = readU64LE(buf, i)
+                        if isPtr(v), v != obj, v != pawn {
+                            localPtrs += 1
+                            ptrCount += 1
+                            let tag = "\(label)+\(hex(UInt64(off + i)))"
+                            let (vt, rcVt) = modRead64(&target, v)
+                            if rcVt == 0, isInGameImage(vt) {
+                                consider(v, tag)
+                                let (d8, rcD8) = modRead64(&target, v + 0xD8)
+                                if rcD8 == 0, isPtr(d8) { consider(d8, tag + "->D8") }
+                                let r = resolveObjRef(v + 0x10FC)
+                                if r != 0 { consider(r, tag + "->10FC") }
+                            }
+                        }
+                        i += 8
+                    }
+                }
+                off += sz
+            }
+        }
+        scanObject(pawn, "pawn", 0x2000)
+        let pRes = resolveObjRef(pawn + 0x10FC)
+        if pRes != 0 { consider(pRes, "pawn->10FC") }
+        if lastController != 0 {
+            scanObject(lastController, "ctrl", 0x2000)
+            let cRes = resolveObjRef(lastController + 0x10FC)
+            if cRes != 0 { consider(cRes, "ctrl->10FC") }
+            let (ps, rcPs) = modRead64(&target, lastController + 0x448)
+            if rcPs == 0, isPtr(ps) {
+                scanObject(ps, "ps", 0x1000)
+                let psRes = resolveObjRef(ps + 0x10FC)
+                if psRes != 0 { consider(psRes, "ps->10FC") }
+            }
+        }
+        gSecondaryAttrBases = Dictionary(uniqueKeysWithValues: found.map { ($0.0, $0.1) })
+        var msg = "secondary scan ptrs=\(ptrCount) found=\(found.count) reject=\(rejectCount)"
+        for (addr, st) in found {
+            msg += " | SEC[\(st.tag)] \(hex(addr)) atk=\(fmt(st.baseAttack)) F=[\(st.rawFactors.map { fmt($0) }.joined(separator: ","))] A13=\(fmt(st.extras[slotPhysDamagePct])) A16=\(fmt(st.extras[slotDamagePct])) A442=\(fmt(st.extras[slotAttackAddition])) A443=\(fmt(st.extras[slotAttackMultiplier]))"
+        }
+        if found.isEmpty, !sampleRejects.isEmpty {
+            msg += " | rejSec: " + sampleRejects.joined(separator: " ; ")
+        }
+        gDamageAttrScanDetail = msg
+        return msg
+    }
+
+    private func ensureDamageExtraCaptured(_ target: inout pa_target_t, attrSet: UInt64) -> (Bool, String) {
+        if gBaseDamageExtraAttrSet == attrSet, gBaseDamageExtraAttrs.count == extraDamageAttrSlots.count {
+            return (true, "cached A13=\(fmt(gBaseDamageExtraAttrs[slotPhysDamagePct])) A16=\(fmt(gBaseDamageExtraAttrs[slotDamagePct])) A442=\(fmt(gBaseDamageExtraAttrs[slotAttackAddition])) A443=\(fmt(gBaseDamageExtraAttrs[slotAttackMultiplier]))")
+        }
+        gDamageExtraApplied = false
+        let cap = captureDamageExtraAttrs(&target, attrSet: attrSet)
+        return (cap.0, "capture " + cap.1)
+    }
+
+    private func prepareDamageLayers(_ target: inout pa_target_t, pawn: UInt64, primaryAttrSet: UInt64) -> String {
+        var msg = "layerExtra "
+        let cap = ensureDamageExtraCaptured(&target, attrSet: primaryAttrSet)
+        msg += "\(cap.0 ? "OK" : "GAGAL") \(cap.1)"
+        let scan = scanSecondaryAttrSets(&target, pawn: pawn, primaryAttrSet: primaryAttrSet)
+        msg += " | " + scan
+        return msg
+    }
+
+    private func applyDamageLayers(_ target: inout pa_target_t, attrSet: UInt64, scale: Float, extraFactor: Float) -> (Bool, String) {
+        var ok = true
+        var detail = ""
+        if gBaseDamageExtraAttrSet == attrSet, gBaseDamageExtraAttrs.count == extraDamageAttrSlots.count {
+            let ex = writeScaledExtraDamageAttrs(&target, attrSet: attrSet, scale: scale, extraFactor: extraFactor)
+            if !ex.0 { ok = false }
+            detail += "primaryExtra[\(ex.0 ? "OK" : "GAGAL")] \(ex.1)"
+        } else {
+            ok = false
+            detail += "primaryExtra SKIP base tidak ada"
+        }
+        var dead: [UInt64] = []
+        for (addr, st) in gSecondaryAttrBases {
+            if !secondaryAttrAlive(&target, addr) {
+                dead.append(addr)
+                detail += " | sec[\(st.tag)] \(hex(addr)) mati/invalid -> dibuang dari cache"
+                continue
+            }
+            let wr = writeSecondaryAttrState(&target, attrSet: addr, state: st, scale: scale, extraFactor: extraFactor)
+            if !wr.0 {
+                detail += " | \(wr.1) [GAGAL]"
+            } else {
+                detail += " | \(wr.1)"
+            }
+        }
+        for addr in dead {
+            gSecondaryAttrBases.removeValue(forKey: addr)
+        }
+        if !dead.isEmpty, gSecondaryAttrBases.isEmpty {
+            gDamageAttrScanAttrSet = 0
+            gDamageAttrScanNs = 0
+        }
+        return (ok, detail)
+    }
+
+    private func restoreDamageLayers(_ target: inout pa_target_t, attrSet: UInt64) -> (Bool, String) {
+        var ok = true
+        var detail = ""
+        if gBaseDamageExtraAttrSet == attrSet, gBaseDamageExtraAttrs.count == extraDamageAttrSlots.count {
+            let ex = restoreDamageExtraAttrs(&target, attrSet: attrSet)
+            if !ex.0 { ok = false }
+            detail += "primaryExtra[\(ex.0 ? "OK" : "GAGAL")] \(ex.1)"
+        } else {
+            detail += "primaryExtra skip (base tidak ada / attrSet beda); "
+        }
+        for (addr, st) in gSecondaryAttrBases {
+            if !secondaryAttrAlive(&target, addr) {
+                detail += " | sec[\(st.tag)] \(hex(addr)) mati/invalid -> skip restore"
+                continue
+            }
+            let wr = restoreSecondaryAttrState(&target, attrSet: addr, state: st)
+            if !wr.0 { ok = false }
+            detail += " | \(wr.1)[\(wr.0 ? "OK" : "GAGAL")]"
+        }
+        return (ok, detail)
+    }
+
+    private func clearDamageLayerState() {
+        gBaseDamageExtraAttrs = [:]
+        gBaseDamageExtraAttrSet = 0
+        gDamageExtraApplied = false
+        gExtraFactorBudget = 1
+        gDamageAttrScanAttrSet = 0
+        gDamageAttrScanNs = 0
+        gDamageAttrScanDetail = ""
+        gSecondaryAttrBases = [:]
     }
 
     private func isInGameImage(_ addr: UInt64) -> Bool {
@@ -613,9 +1086,10 @@ final class CheatController: ObservableObject {
             }
         }
         if vals.allSatisfy({ abs($0) <= 0.0001 }) { return true }
+        let attackCap = currentAttackCap()
         for (i, v) in vals.enumerated() {
             let base = gBaseAttackFactors[i]
-            let scaled = min(base * scale, maxDamageValue)
+            let scaled = min(base * scale, attackCap)
             let okBase = abs(v - base) <= max(0.01, abs(base) * 0.01)
             let okScaled = abs(v - scaled) <= max(0.01, abs(scaled) * 0.005)
             if !okBase && !okScaled { return false }
@@ -914,10 +1388,11 @@ final class CheatController: ObservableObject {
         }
         var ok = true
         var detail = "sync"
+        let attackCap = currentAttackCap()
         let allZero = curValues.allSatisfy { abs($0) <= 0.0001 }
         for (i, idx) in attackFactorIndices.enumerated() {
             let base = gBaseAttackFactors[i]
-            let targetVal = min(base * scale, maxDamageValue)
+            let targetVal = min(base * scale, attackCap)
             let cur = curValues[i]
             let tol = max(0.01, abs(targetVal) * 0.005)
             let matchesBase = abs(cur - base) <= max(0.01, abs(base) * 0.01)
@@ -929,7 +1404,7 @@ final class CheatController: ObservableObject {
             }
         }
         for (i, idx) in attackFactorIndices.enumerated() {
-            let targetVal = min(gBaseAttackFactors[i] * scale, maxDamageValue)
+            let targetVal = min(gBaseAttackFactors[i] * scale, attackCap)
             let cur = curValues[i]
             let tol = max(0.01, abs(targetVal) * 0.005)
             if abs(cur - targetVal) <= tol { continue }
@@ -1156,6 +1631,8 @@ final class CheatController: ObservableObject {
             if damage2xEnabled {
                 gDamageParam = 0
                 gAttackComp = 0
+                gDamageExtraApplied = false
+                clearDamageLayerState()
                 let dp = resolveDamageParamInfo(&target, pawn: pawn)
                 paramForLog = dp.param
                 attackForLog = dp.attackComp
@@ -1163,13 +1640,14 @@ final class CheatController: ObservableObject {
                 snapForLog = snapshot
                 captureDamageBase(&target, attrSet: attrSet, snapshot: snapshot)
             }
+            let layerPrep = damage2xEnabled ? prepareDamageLayers(&target, pawn: pawn, primaryAttrSet: attrSet) : ""
             let reScale = effectiveDamageScale(for: gDamageMultiplier)
             let reAtk = min(gBaseAttack * reScale, maxDamageValue)
             let baseFactorSum = gBaseAttackFactors.reduce(0, +)
             let rawFactorSum = gBaseAttackFactorsRaw.reduce(0, +)
             let usedFStr = gBaseAttackFactors.map { fmt($0) }.joined(separator: ",")
             let rawFStr = gBaseAttackFactorsRaw.map { fmt($0) }.joined(separator: ",")
-            setStatus("[Cheat] reacquire setelah loading: pawn \(hex(oldPawn)) -> \(hex(pawn)), attrSet \(hex(oldAttrSet)) -> \(hex(attrSet)); baseAttack=\(fmt(gBaseAttack)) baseF=[\(usedFStr)] rawF=[\(rawFStr)] fallback=\(gBaseAttackFactorsFallback) rawFactorSum=\(fmt(rawFactorSum)) usedFactorSum=\(fmt(baseFactorSum)) scale=\(fmt(reScale)) scaledAttack=\(fmt(reAtk)) attackComp=\(hex(attackForLog)) param=\(hex(paramForLog)) snapshot=\(hex(snapForLog)); cheat diaktifkan ulang")
+            setStatus("[Cheat] reacquire setelah loading: pawn \(hex(oldPawn)) -> \(hex(pawn)), attrSet \(hex(oldAttrSet)) -> \(hex(attrSet)); baseAttack=\(fmt(gBaseAttack)) baseF=[\(usedFStr)] rawF=[\(rawFStr)] fallback=\(gBaseAttackFactorsFallback) rawFactorSum=\(fmt(rawFactorSum)) usedFactorSum=\(fmt(baseFactorSum)) scale=\(fmt(reScale)) scaledAttack=\(fmt(reAtk)) attackComp=\(hex(attackForLog)) param=\(hex(paramForLog)) snapshot=\(hex(snapForLog)) | \(layerPrep); cheat diaktifkan ulang")
         } else if lastPawn == 0 {
             lastPawn = pawn
             lastAttrSet = attrSet
@@ -1207,14 +1685,19 @@ final class CheatController: ObservableObject {
                 let cap = captureAttackFactorBase(&target, attrSet: attrSet)
                 if !cap.0 { writeFailed = true }
             }
+            // Scan/capture layer extra dulu supaya budget cap tahu jumlah attrSet kedua.
+            let layerPrep = prepareDamageLayers(&target, pawn: pawn, primaryAttrSet: attrSet)
             if gBaseAttackFactors.count == attackFactorIndices.count {
                 let scaledFactors = writeScaledAttackFactors(&target, attrSet: attrSet, multiplier: gDamageMultiplier)
                 if !scaledFactors.0 { writeFailed = true }
             }
             let scale = effectiveDamageScale(for: gDamageMultiplier)
             gAppliedDamageScale = scale
-            let scaledAttack = min(gBaseAttack * scale, maxDamageValue)
+            let attackCapNow = currentAttackCap()
+            let scaledAttack = min(gBaseAttack * scale, attackCapNow)
             if writeAttrIfNeeded(&target, attrSet, slotAttack, scaledAttack) != 0 { writeFailed = true }
+            let layerWrite = applyDamageLayers(&target, attrSet: attrSet, scale: scale, extraFactor: gExtraFactorBudget)
+            if !layerWrite.0 { writeFailed = true }
             var attrNow = "attrAtkNow=\(fmt(readAttr(&target, attrSet, slotAttack))) attrFNow=["
             for idx: UInt64 in 1...10 {
                 attrNow += fmt(readFactor(&target, attrSet, idx))
@@ -1223,7 +1706,7 @@ final class CheatController: ObservableObject {
             attrNow += "] baseFallback=\(gBaseAttackFactorsFallback)"
             let dp = resolveDamageParamInfo(&target, pawn: pawn)
             let sync = syncScaledSnapshot(&target, param: dp.param, scale: scale)
-            var combatDetail = attrNow + " | " + dp.detail
+            var combatDetail = attrNow + " | layerPrep=\(layerPrep) | layerWrite=\(layerWrite.1) | " + dp.detail
             if dp.param != 0 {
                 combatDetail += " | snapshotSync=\(sync.0 ? "OK" : "FAIL(non-fatal)") \(sync.1)"
                 if !sync.0 {
@@ -1724,18 +2207,25 @@ final class CheatController: ObservableObject {
                 return
             }
         }
+        let layerPrep = prepareDamageLayers(&target, pawn: pawn, primaryAttrSet: attrSet)
+        lines.append("step4d layer extra+secondary: \(layerPrep)")
+
         let factorWrite = writeScaledAttackFactors(&target, attrSet: attrSet, multiplier: newMultiplier)
         lines.append("step5 tulis factor array \(factorWrite.1)")
 
         let scale = effectiveDamageScale(for: newMultiplier)
         gAppliedDamageScale = scale
-        let targetAttack = min(gBaseAttack * scale, maxDamageValue)
+        let attackCapNow = currentAttackCap()
+        let targetAttack = min(gBaseAttack * scale, attackCapNow)
         let rcAttr = writeAttrRC(&target, attrSet, slotAttack, targetAttack)
         let backAttr = readAttr(&target, attrSet, slotAttack)
-        lines.append("step6 tulis attrSet Attack[1]=\(fmt(gBaseAttack)) x scale \(fmt(scale)) = \(fmt(targetAttack)) (cap \(fmt(maxDamageValue))) rc=\(rcAttr) readback=\(fmt(backAttr))")
+        lines.append("step6 tulis attrSet Attack[1]=\(fmt(gBaseAttack)) x scale \(fmt(scale)) = \(fmt(targetAttack)) (cap \(fmt(attackCapNow)), extraBudget=\(fmt(gExtraFactorBudget))) rc=\(rcAttr) readback=\(fmt(backAttr))")
+
+        let layerWrite = applyDamageLayers(&target, attrSet: attrSet, scale: scale, extraFactor: gExtraFactorBudget)
+        lines.append("step6c tulis layer extra+secondary: \(layerWrite.0 ? "OK" : "GAGAL") \(layerWrite.1)")
 
         lastPawn = pawn
-        if rcAttr == 0 && factorWrite.0 {
+        if rcAttr == 0 && factorWrite.0 && layerWrite.0 {
             lastAttrSet = attrSet
         } else {
             lastAttrSet = 0
@@ -1746,9 +2236,9 @@ final class CheatController: ObservableObject {
         }
         let tol = max(1.0, targetAttack * 0.05)
         let attrOk = rcAttr == 0 && backAttr != nil && abs((backAttr ?? 0) - targetAttack) <= tol
-        let ok = attrOk && factorWrite.0
-        lines.append("step7 timer 50ms reassert factor array + attrSet Attack[1]=base x scale \(fmt(scale)) (cap \(fmt(maxDamageValue)))")
-        lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(newMultiplier) ON (Attack[1] \(fmt(gBaseAttack)) -> \(fmt(targetAttack)), factor combat ikut discale, cap <= \(fmt(maxDamageValue)))")
+        let ok = attrOk && factorWrite.0 && layerWrite.0
+        lines.append("step7 timer 50ms reassert factor array + attrSet Attack[1]=base x scale \(fmt(scale)) (cap \(fmt(attackCapNow)))")
+        lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(newMultiplier) ON (Attack[1] \(fmt(gBaseAttack)) -> \(fmt(targetAttack)), factor + extra attr + secondary ikut discale, cap <= \(fmt(maxDamageValue)))")
         setStatus(lines.joined(separator: "\n"))
     }
 
@@ -1824,9 +2314,13 @@ final class CheatController: ObservableObject {
             }
             gBaseAttack = atk
             gBaseSnapshotAttack = (snapAtk ?? 0) > 0 ? (snapAtk ?? atk) : atk
+            clearDamageLayerState()
+            let layerPrep = prepareDamageLayers(&target, pawn: pawn, primaryAttrSet: attrSet)
+            lines.append("step6b layer extra+secondary: \(layerPrep)")
             let scale = effectiveDamageScale(for: multiplier)
             gAppliedDamageScale = scale
-            let scaledAtk = min(atk * scale, maxDamageValue)
+            let attackCapNow = currentAttackCap()
+            let scaledAtk = min(atk * scale, attackCapNow)
             let snapMatchesBase = snapAtk != nil && abs((snapAtk ?? 0) - atk) <= max(1.0, atk * 0.05)
             let snapMatchesScaled = snapAtk != nil && abs((snapAtk ?? 0) - scaledAtk) <= max(1.0, scaledAtk * 0.10)
             gSnapshotAttackValid = snapshot != 0 && (snapMatchesBase || snapMatchesScaled)
@@ -1836,16 +2330,19 @@ final class CheatController: ObservableObject {
 
             let rcAttr = writeAttrRC(&target, attrSet, slotAttack, scaledAtk)
             let backAttr = readAttr(&target, attrSet, slotAttack)
-            lines.append("step8 tulis attrSet Attack[1]=\(fmt(atk)) x scale \(fmt(scale)) = \(fmt(scaledAtk)) (cap \(fmt(maxDamageValue))) rc=\(rcAttr) readback=\(fmt(backAttr))")
+            lines.append("step8 tulis attrSet Attack[1]=\(fmt(atk)) x scale \(fmt(scale)) = \(fmt(scaledAtk)) (cap \(fmt(attackCapNow)), extraBudget=\(fmt(gExtraFactorBudget))) rc=\(rcAttr) readback=\(fmt(backAttr))")
+
+            let layerWrite = applyDamageLayers(&target, attrSet: attrSet, scale: scale, extraFactor: gExtraFactorBudget)
+            lines.append("step8b tulis layer extra+secondary: \(layerWrite.0 ? "OK" : "GAGAL") \(layerWrite.1)")
 
             damage2xEnabled = true
             lastPawn = pawn
             lastAttrSet = attrSet
             let tol = max(1.0, scaledAtk * 0.05)
             let attrOk = rcAttr == 0 && backAttr != nil && abs((backAttr ?? 0) - scaledAtk) <= tol
-            let ok = attrOk && factorWrite.0
-            lines.append("step9 timer 50ms akan reassert factor array basis/bonus + attrSet Attack[1]=base x scale \(fmt(scale)) (cap \(fmt(maxDamageValue)))")
-            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(multiplier) ON (factor combat + Attack[1] \(fmt(atk)) -> \(fmt(scaledAtk)), cap <= \(fmt(maxDamageValue)))")
+            let ok = attrOk && factorWrite.0 && layerWrite.0
+            lines.append("step9 timer 50ms akan reassert factor array basis/bonus + attrSet Attack[1]=base x scale \(fmt(scale)) (cap \(fmt(attackCapNow))) + layer extra/secondary")
+            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(multiplier) ON (factor combat + Attack[1] \(fmt(atk)) -> \(fmt(scaledAtk)) + extra attr/secondary, cap <= \(fmt(maxDamageValue)))")
         } else {
             let baseAtk = gBaseAttack > 0 ? gBaseAttack : (atk ?? 0)
             let factorRestore = restoreAttackFactors(&target, attrSet: attrSet)
@@ -1855,6 +2352,8 @@ final class CheatController: ObservableObject {
             lines.append("step7 restore attrSet Attack[1]=\(fmt(baseAtk)) rc=\(rcAttr) readback=\(fmt(backAttr))")
             let snapRestore = restoreSnapshotFactors(&target, snapshot: snapshot)
             lines.append("step8 restore factor snapshot source: \(snapRestore.0 ? "OK" : "GAGAL/skip") \(snapRestore.1)")
+            let layerRestore = restoreDamageLayers(&target, attrSet: attrSet)
+            lines.append("step8b restore layer extra+secondary: \(layerRestore.0 ? "OK" : "GAGAL") \(layerRestore.1)")
 
             damage2xEnabled = false
             gSnapshotAttackValid = false
@@ -1867,8 +2366,9 @@ final class CheatController: ObservableObject {
             gDamageParam = 0
             gAttackComp = 0
             lastDamageScanNs = 0
-            let ok = rcAttr == 0 && factorRestore.0
-            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(multiplier) OFF (factor array + Attack[1] + snapshot dipulihkan)")
+            clearDamageLayerState()
+            let ok = rcAttr == 0 && factorRestore.0 && layerRestore.0
+            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(multiplier) OFF (factor array + Attack[1] + snapshot + extra attr/secondary dipulihkan)")
         }
         setStatus(lines.joined(separator: "\n"))
     }
