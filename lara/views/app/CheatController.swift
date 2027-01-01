@@ -550,27 +550,67 @@ final class CheatController: ObservableObject {
     }
 
     // Snapshot wrapper valid kalau factor array di wrapper+0x28 terbaca,
-    // finite, dan tidak berupa sampah raksasa (contoh 3e37 dari object salah).
+    // finite, dan tidak berupa sampah raksasa (contoh -7.8e11 / 7.7e23 dari
+    // object salah). Cek juga F11..F20 (defense target) dan F40..F43
+    // (physical bonus) karena wrapper asli menyalin seluruh factor array.
+    // Batas atas dibuat 2x maxDamageValue: cukup longgar untuk hasil scale
+    // cheat, tapi tetap menolak garbage.
+    private func snapshotWrapperFacts(_ target: inout pa_target_t, _ wrapper: UInt64, label: String)
+        -> (Bool, String) {
+        guard isPtr(wrapper), !isInGameImage(wrapper) else {
+            return (false, "\(label)=\(hex(wrapper)) bukan heap ptr valid")
+        }
+        let limit = maxDamageValue * 2
+        for idx: UInt64 in 1...20 {
+            let (v, rc) = readSnapAttrRC(&target, wrapper, idx)
+            guard rc == 0, let v, v.isFinite else {
+                return (false, "\(label) idx=\(idx) gagal baca rc=\(rc) val=\(fmt(v))")
+            }
+            if abs(v) > limit {
+                return (false, "\(label) idx=\(idx) nilai=\(String(format: "%.2f", v)) di luar batas ±\(fmt(limit))")
+            }
+        }
+        for idx: UInt64 in 40...43 {
+            let (v, rc) = readSnapAttrRC(&target, wrapper, idx)
+            guard rc == 0, let v, v.isFinite else {
+                return (false, "\(label) idx=\(idx) gagal baca rc=\(rc) val=\(fmt(v))")
+            }
+            if abs(v) > limit {
+                return (false, "\(label) idx=\(idx) nilai=\(String(format: "%.2f", v)) di luar batas ±\(fmt(limit))")
+            }
+        }
+        return (true, "")
+    }
+
     private func snapshotFactorsPlausible(_ target: inout pa_target_t, _ wrapper: UInt64) -> Bool {
-        guard isPtr(wrapper) else { return false }
-        // F1..F10 semuanya dipakai formula damage source (basis + percentage).
-        // Kalau F6..F10 berisi sampah raksasa, wrapper itu object salah.
-        for idx: UInt64 in 1...10 {
-            guard let v = readSnapAttr(&target, wrapper, idx),
-                  v.isFinite, abs(v) <= 1_000_000_000_000 else { return false }
+        snapshotWrapperFacts(&target, wrapper, label: "wrapper").0
+    }
+
+    private func sourceAttackAllZero(_ target: inout pa_target_t, _ wrapper: UInt64) -> Bool {
+        for idx in attackFactorIndices {
+            guard let v = readSnapAttr(&target, wrapper, idx), v.isFinite else { return false }
+            if abs(v) > 0.0001 { return false }
         }
         return true
     }
 
     // Factor source snapshot harus cocok dengan factor attrSet player
-    // (base atau scaled) atau masih all-zero sebelum terisi. Ini membuang
-    // object random yang factor-nya angka finite tapi ngawur.
+    // (base atau scaled) atau masih all-zero sebelum terisi. F6..F10
+    // (percentage) tidak ikut discale, jadi harus sama dengan base attrSet.
     private func snapshotMatchesAttackBase(_ target: inout pa_target_t, _ wrapper: UInt64, scale: Float) -> Bool {
         guard gBaseAttackFactors.count == attackFactorIndices.count else { return true }
         var vals: [Float] = []
         for idx in attackFactorIndices {
             guard let v = readSnapAttr(&target, wrapper, idx), v.isFinite else { return false }
             vals.append(v)
+        }
+        if gBaseAttackPctFactors.count == 5 {
+            let pctIdx: [UInt64] = [6, 7, 8, 9, 10]
+            for (i, idx) in pctIdx.enumerated() {
+                guard let v = readSnapAttr(&target, wrapper, idx), v.isFinite else { return false }
+                let base = gBaseAttackPctFactors[i]
+                if abs(v - base) > max(0.01, abs(base) * 0.01) { return false }
+            }
         }
         if vals.allSatisfy({ abs($0) <= 0.0001 }) { return true }
         for (i, v) in vals.enumerated() {
@@ -584,9 +624,10 @@ final class CheatController: ObservableObject {
     }
 
     // UArashiDamageComputationParameter: object dengan +0x628 = method
-    // (diisi Execute), +0x1f28 = 4 (diisi Execute), +0x400 = SOURCE wrapper,
-    // +0x408 = TARGET wrapper. Tolak CDO/UClass yang wrapper-nya alamat image
-    // dan tolak object yang dua wrapper-nya terlalu dekat / factor sampah.
+    // (diisi Execute), +0x1f28 = 3/4 (indikator Execute), +0x400 = SOURCE
+    // wrapper, +0x408 = TARGET wrapper. Tolak CDO/UClass yang wrapper-nya
+    // alamat image dan tolak object yang dua wrapper-nya terlalu dekat,
+    // factor sampah, atau source all-zero tanpa indikator Execute kuat.
     private func evaluateDamageParam(_ target: inout pa_target_t, _ p: UInt64, captureReason: Bool) -> (Bool, String) {
         guard isPtr(p) else { return (false, "") }
         if isInGameImage(p) { return (false, "") }
@@ -596,33 +637,50 @@ final class CheatController: ObservableObject {
         }
         let (src, rcSrc) = modRead64(&target, p + 0x400)
         let (tgt, rcTgt) = modRead64(&target, p + 0x408)
-        var wrappersHeap = false
-        var rejectReason = ""
-        if rcSrc == 0, rcTgt == 0, isPtr(src), isPtr(tgt),
-           !isInGameImage(src), !isInGameImage(tgt), src != tgt {
-            let dist = src > tgt ? src - tgt : tgt - src
-            // Wrapper source butuh field sampai +0xd0 dan target sampai +0x78;
-            // dua object valid tidak mungkin hanya 0x20 terpisah.
-            if dist >= 0x80, snapshotFactorsPlausible(&target, src) {
-                if snapshotMatchesAttackBase(&target, src, scale: gAppliedDamageScale) {
-                    wrappersHeap = true
-                } else if captureReason {
-                    var vals: [String] = []
-                    for idx: UInt64 in 1...10 { vals.append(fmt(readSnapAttr(&target, src, idx))) }
-                    var tvals: [String] = []
-                    for idx: UInt64 in 11...16 { tvals.append(fmt(readSnapAttr(&target, tgt, idx))) }
-                    rejectReason = "srcMismatch src=\(hex(src)) srcF=[\(vals.joined(separator: ","))] tgt=\(hex(tgt)) tgtF11..16=[\(tvals.joined(separator: ","))]"
-                }
-            }
-        }
         let (method, rcMethod) = modRead32(&target, p + 0x628)
         let methodValid = rcMethod == 0 && method >= 1 && method <= 31
         let (m1f28, rc1f28) = modRead32(&target, p + 0x1F28)
-        let m1f28Valid = rc1f28 == 0 && m1f28 >= 1 && m1f28 <= 32
-        if wrappersHeap && (methodValid || m1f28Valid) { return (true, "") }
-        if methodValid && wrappersHeap { return (true, "") }
-        if captureReason, methodValid, !rejectReason.isEmpty {
-            return (false, "rej method=\(method) m1=\(m1f28) rcM1=\(rc1f28) \(rejectReason)")
+        let m1f28Strong = rc1f28 == 0 && (m1f28 == 3 || m1f28 == 4)
+        let m1f28Notable = rc1f28 == 0 && m1f28 >= 1 && m1f28 <= 32
+        let notable = methodValid || m1f28Notable
+        var wrappersOK = false
+        var rejectReason = ""
+        if rcSrc != 0 || rcTgt != 0 || !isPtr(src) || !isPtr(tgt) || src == tgt {
+            rejectReason = "ptr wrapper invalid src=\(hex(src)) rc=\(rcSrc) tgt=\(hex(tgt)) rc=\(rcTgt)"
+        } else {
+            let dist = src > tgt ? src - tgt : tgt - src
+            // Wrapper source butuh field sampai +0xd0 dan target sampai +0x78;
+            // dua object valid tidak mungkin hanya 0x20 terpisah.
+            if dist < 0x80 {
+                rejectReason = "wrapper terlalu dekat dist=\(hex(dist)) src=\(hex(src)) tgt=\(hex(tgt))"
+            } else {
+                let srcChk = snapshotWrapperFacts(&target, src, label: "src")
+                if !srcChk.0 {
+                    rejectReason = "\(srcChk.1) method=\(method) m1f28=\(m1f28)"
+                } else {
+                    let tgtChk = snapshotWrapperFacts(&target, tgt, label: "tgt")
+                    if !tgtChk.0 {
+                        rejectReason = "\(tgtChk.1) src=\(hex(src)) method=\(method) m1f28=\(m1f28)"
+                    } else if !snapshotMatchesAttackBase(&target, src, scale: gAppliedDamageScale) {
+                        var vals: [String] = []
+                        for idx: UInt64 in 1...10 { vals.append(fmt(readSnapAttr(&target, src, idx))) }
+                        var tvals: [String] = []
+                        for idx: UInt64 in 11...16 { tvals.append(fmt(readSnapAttr(&target, tgt, idx))) }
+                        rejectReason = "srcMismatch src=\(hex(src)) srcF=[\(vals.joined(separator: ","))] tgt=\(hex(tgt)) tgtF11..16=[\(tvals.joined(separator: ","))]"
+                    } else if sourceAttackAllZero(&target, src), !m1f28Strong {
+                        rejectReason = "sourceAllZero m1f28=\(m1f28) rcM1=\(rc1f28) method=\(method) butuh m1f28=3/4"
+                    } else {
+                        wrappersOK = true
+                    }
+                }
+            }
+        }
+        if wrappersOK && (methodValid || m1f28Strong) { return (true, "") }
+        if captureReason, notable {
+            if !rejectReason.isEmpty {
+                return (false, "rej method=\(method) m1=\(m1f28) rcM1=\(rc1f28) \(rejectReason)")
+            }
+            return (false, "rej method=\(method) m1=\(m1f28) rcM1=\(rc1f28) indikator Execute tidak cocok methodValid=\(methodValid) m1Strong=\(m1f28Strong)")
         }
         return (false, "")
     }
@@ -636,7 +694,7 @@ final class CheatController: ObservableObject {
         let (method, rcMethod) = modRead32(&target, p + 0x628)
         if rcMethod == 0, method >= 1, method <= 31 { score += 4 }
         let (m1f28, rc1f28) = modRead32(&target, p + 0x1F28)
-        if rc1f28 == 0, m1f28 >= 1, m1f28 <= 32 { score += 1 }
+        if rc1f28 == 0, m1f28 == 3 || m1f28 == 4 { score += 5 } else if rc1f28 == 0, m1f28 >= 1, m1f28 <= 32 { score += 1 }
         let (src, rcSrc) = modRead64(&target, p + 0x400)
         let (tgt, rcTgt) = modRead64(&target, p + 0x408)
         if rcSrc == 0, rcTgt == 0, isPtr(src), isPtr(tgt),
@@ -679,7 +737,7 @@ final class CheatController: ObservableObject {
                                 bestField = 0
                                 bestLabel = "pawn+\(hex(UInt64(off + i))) direct=\(hex(v)) score=\(sc)"
                             }
-                        } else if rejects.count < 2 {
+                        } else if rejects.count < 4 {
                             let ev = evaluateDamageParam(&target, v, captureReason: true)
                             if !ev.1.isEmpty {
                                 rejects.append("pawn+\(hex(UInt64(off + i))) direct \(ev.1)")
@@ -699,7 +757,7 @@ final class CheatController: ObservableObject {
                                         bestField = field
                                         bestLabel = "pawn+\(hex(UInt64(off + i))) -> \(label)=\(hex(p)) score=\(sc)"
                                     }
-                                } else if rejects.count < 2 {
+                                } else if rejects.count < 4 {
                                     let ev = evaluateDamageParam(&target, p, captureReason: true)
                                     if !ev.1.isEmpty {
                                         rejects.append("pawn+\(hex(UInt64(off + i))) -> \(label)=\(hex(p)) \(ev.1)")
@@ -789,7 +847,7 @@ final class CheatController: ObservableObject {
         }
         if allowScan {
             let now = DispatchTime.now().uptimeNanoseconds
-            if lastDamageScanNs == 0 || now &- lastDamageScanNs >= 500_000_000 {
+            if lastDamageScanNs == 0 || now &- lastDamageScanNs >= 100_000_000 {
                 lastDamageScanNs = now
                 let scanned = scanPawnForDamageParam(&target, pawn: pawn)
                 detail += " | scan: \(scanned.detail)"
@@ -815,19 +873,27 @@ final class CheatController: ObservableObject {
         guard gBaseAttackFactors.count == attackFactorIndices.count, param != 0 else { return (true, "skip") }
         let (snap, rcSnap) = modRead64(&target, param + 0x400)
         guard rcSnap == 0, isPtr(snap), !isInGameImage(snap) else { return (true, "no snapshot") }
+        let (tgt, rcTgt) = modRead64(&target, param + 0x408)
+        guard rcTgt == 0, isPtr(tgt) else {
+            return (false, "targetInvalid rc=\(rcTgt) tgt=\(hex(tgt))")
+        }
         // Validasi dulu SEBELUM nulis. Object param salah (false positive)
         // bisa punya pointer wrapper ke heap random; nulis ke situ bikin crash.
+        let srcChk = snapshotWrapperFacts(&target, snap, label: "src")
+        guard srcChk.0 else { return (false, "snapshotInvalid \(srcChk.1)") }
+        let tgtChk = snapshotWrapperFacts(&target, tgt, label: "tgt")
+        guard tgtChk.0 else { return (false, "targetInvalid \(tgtChk.1)") }
         var curValues: [Float] = []
         for idx in attackFactorIndices {
             guard let cur = readSnapAttr(&target, snap, idx),
-                  cur.isFinite, abs(cur) <= 1_000_000_000_000 else {
+                  cur.isFinite, abs(cur) <= maxDamageValue * 2 else {
                 return (false, "snapshotInvalid idx=\(idx) read=\(fmt(readSnapAttr(&target, snap, idx)))")
             }
             curValues.append(cur)
         }
         for idx: UInt64 in 6...10 {
             guard let v = readSnapAttr(&target, snap, idx),
-                  v.isFinite, abs(v) <= 1_000_000_000_000 else {
+                  v.isFinite, abs(v) <= maxDamageValue * 2 else {
                 return (false, "snapshotInvalid idx=\(idx) read=\(fmt(readSnapAttr(&target, snap, idx)))")
             }
         }
