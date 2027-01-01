@@ -36,9 +36,27 @@ final class CheatController: ObservableObject {
     private let slotAttackMultiplier: UInt64 = 443
     private let slotIsInvincible: UInt64 = 533
     private let extraDamageAttrSlots: [UInt64] = [13, 16, 442, 443]
-    // Faktor pengali extra attr dibatasi 16x; effective attack utama dibagi
+    // Element Damage Up: tiap grup berisi [base element, element %, specialization, result %].
+    // Water[108/421/111/112], Fire[124/422/127/128], Ice[141/423/144/145],
+    // Thunder[159/424/162/165], Dragon[177/425/180/181].
+    // Cuma grup yang punya nilai nonzero yang di-scale (elemen aktif).
+    private let elementDamageGroups: [(name: String, slots: [UInt64])] = [
+        ("Water", [108, 421, 111, 112]),
+        ("Fire", [124, 422, 127, 128]),
+        ("Ice", [141, 423, 144, 145]),
+        ("Thunder", [159, 424, 162, 165]),
+        ("Dragon", [177, 425, 180, 181])
+    ]
+    private let elementBaseSlots: Set<UInt64> = [108, 124, 141, 159, 177]
+    private let elementPctSlots: Set<UInt64> = [421, 422, 423, 424, 425]
+    private let elementSpecSlots: Set<UInt64> = [111, 127, 144, 162, 180]
+    private let elementResultPctSlots: Set<UInt64> = [112, 128, 145, 165, 181]
+    private var allExtraDamageAttrSlots: [UInt64] {
+        extraDamageAttrSlots + elementDamageGroups.flatMap { $0.slots }
+    }
+    // Faktor pengali extra attr dibatasi 100x; effective attack utama dibagi
     // budget ini supaya gabungan primary + extra attr tetap <= maxDamageValue.
-    private let maxExtraDamageFactor: Float = 16
+    private let maxExtraDamageFactor: Float = 100
     // Effective attack dibatasi 1 miliar supaya setelah dikali multiplier
     // skill game, final damage tetap di bawah 2 miliar dan tidak overflow
     // (x5.000.000 yang mentok 2 miliar bikin damage harder hunt tidak keluar).
@@ -469,12 +487,12 @@ final class CheatController: ObservableObject {
     }
 
     private func extraFactorBudget(for multiplier: Int) -> Float {
-        guard gBaseAttackFactorsFallback else { return 1 }
+        // Extra stat (Damage%/AtkMult/element) selalu discale sesuai multiplier
+        // yang dipilih; budget effective attack dibagi ef supaya tetap <= cap.
         return min(Float(max(1, multiplier)), maxExtraDamageFactor)
     }
 
     private func currentAttackCap(extraFactor: Float? = nil) -> Float {
-        guard gBaseAttackFactorsFallback else { return maxDamageValue }
         let ef = max(1, extraFactor ?? gExtraFactorBudget)
         // Primary + semua secondary attrSet dibagi rata supaya total budget <= maxDamageValue.
         let targets = Float(max(1, 1 + gSecondaryAttrBases.count))
@@ -593,24 +611,35 @@ final class CheatController: ObservableObject {
 
     private func extraAttrScaledValue(slot: UInt64, base: Float, baseAttack: Float, scale: Float, extraFactor: Float, cap: Float) -> Float {
         let ef = max(1, extraFactor)
-        let perAttr = powf(ef, 0.25)
-        switch slot {
-        case slotPhysDamagePct, slotDamagePct:
+        let statScale = max(1, powf(ef, 0.25))
+        if slot == slotPhysDamagePct || slot == slotDamagePct || elementPctSlots.contains(slot) || elementResultPctSlots.contains(slot) {
+            // Persentase: naikkan dari (100 + base%) dikali statScale.
             let curMult = max(0, 100 + base)
-            let target = curMult * perAttr - 100
+            let target = curMult * statScale - 100
             if target > base {
-                return min(target, max(1_000_000, base))
+                return min(target, 1_000_000)
             }
             return base
+        }
+        if elementBaseSlots.contains(slot) {
+            if base > 0 { return min(base * statScale, 100_000_000) }
+            return base
+        }
+        if elementSpecSlots.contains(slot) {
+            if base > 0 { return min(base * statScale, 100_000_000) }
+            return base
+        }
+        switch slot {
         case slotAttackAddition:
-            let add = min(max(0, baseAttack * max(0, scale - 1)), max(0, cap * (perAttr - 1)))
+            let add = min(max(0, baseAttack * max(0, scale - 1)), max(0, cap * (statScale - 1)))
             return base + add
         case slotAttackMultiplier:
-            // 0 = belum aktif / nonaktif, jangan diubah jadi angka random.
             if base > 0 {
-                return min(base * perAttr, max(1_000_000, base))
+                return min(base * statScale, 1_000_000)
             }
-            return base
+            // AttackMultiplier aslinya 0: coba aktifkan sebagai bonus rasio
+            // (statScale - 1), misal x100 -> +2.16x / 216%.
+            return max(0, statScale - 1)
         default:
             return base
         }
@@ -622,64 +651,111 @@ final class CheatController: ObservableObject {
         for slot in extraDamageAttrSlots {
             let (v, rc) = readAttrRC(&target, attrSet, slot)
             guard rc == 0, let v, v.isFinite, abs(v) <= maxDamageValue else {
-                return (false, detail + "A\(slot)=GAGAL rc=\(rc) val=\(fmt(v)); ", [:])
+                detail += "A\(slot)=invalid skip rc=\(rc) val=\(fmt(v)); "
+                continue
             }
             base[slot] = v
             detail += "A\(slot)=\(fmt(v)) "
         }
-        return (true, detail, base)
+        for group in elementDamageGroups {
+            var vals: [(UInt64, Float)] = []
+            var valid = true
+            for slot in group.slots {
+                let (v, rc) = readAttrRC(&target, attrSet, slot)
+                guard rc == 0, let v, v.isFinite, abs(v) <= maxDamageValue else {
+                    valid = false
+                    detail += "E\(group.name)A\(slot)=invalid skip rc=\(rc); "
+                    break
+                }
+                vals.append((slot, v))
+            }
+            guard valid else { continue }
+            let active = vals.contains { pair in abs(pair.1) > 0.0001 }
+            if !active {
+                detail += "E\(group.name)=nonaktif(0); "
+                continue
+            }
+            for (slot, v) in vals {
+                base[slot] = v
+                detail += "E\(group.name)A\(slot)=\(fmt(v)) "
+            }
+        }
+        return (!base.isEmpty, detail, base)
+    }
+
+    private func damageAttrLabel(_ slot: UInt64) -> String {
+        switch slot {
+        case 13: return "PhysDmg%[13]"
+        case 16: return "Dmg%[16]"
+        case 442: return "AtkAdd[442]"
+        case 443: return "AtkMult[443]"
+        case 108: return "WaterBase[108]"
+        case 421: return "WaterElem%[421]"
+        case 111: return "WaterSpec[111]"
+        case 112: return "WaterResult%[112]"
+        case 124: return "FireBase[124]"
+        case 422: return "FireElem%[422]"
+        case 127: return "FireSpec[127]"
+        case 128: return "FireResult%[128]"
+        case 141: return "IceBase[141]"
+        case 423: return "IceElem%[423]"
+        case 144: return "IceSpec[144]"
+        case 145: return "IceResult%[145]"
+        case 159: return "ThunderBase[159]"
+        case 424: return "ThunderElem%[424]"
+        case 162: return "ThunderSpec[162]"
+        case 165: return "ThunderResult%[165]"
+        case 177: return "DragonBase[177]"
+        case 425: return "DragonElem%[425]"
+        case 180: return "DragonSpec[180]"
+        case 181: return "DragonResult%[181]"
+        default: return "A\(slot)"
+        }
     }
 
     private func writeExtraAttrsAt(_ target: inout pa_target_t, attrSet: UInt64, baseExtras: [UInt64: Float], baseAttack: Float, scale: Float, extraFactor: Float) -> (Bool, String) {
-        guard baseExtras.count == extraDamageAttrSlots.count else {
+        guard !baseExtras.isEmpty else {
             return (false, "base extra attr belum ada")
         }
         let ef = max(1, extraFactor)
         let cap = currentAttackCap(extraFactor: ef)
         var ok = true
         var detail = ""
-        for slot in extraDamageAttrSlots {
-            guard let base = baseExtras[slot] else {
-                ok = false
-                detail += "A\(slot)=noBase; "
-                continue
-            }
+        for slot in allExtraDamageAttrSlots {
+            guard let base = baseExtras[slot] else { continue }
             let targetVal = extraAttrScaledValue(slot: slot, base: base, baseAttack: baseAttack, scale: scale, extraFactor: ef, cap: cap)
             let tol = max(0.01, abs(targetVal) * 0.005)
             if let cur = readAttr(&target, attrSet, slot), cur.isFinite, abs(cur - targetVal) <= tol {
-                detail += "A\(slot) sudah \(fmt(cur)); "
+                detail += "\(damageAttrLabel(slot)) sudah \(fmt(cur)); "
                 continue
             }
             let rc = writeAttrRC(&target, attrSet, slot, targetVal)
             let back = readAttr(&target, attrSet, slot)
             let good = rc == 0 && back != nil && back!.isFinite && abs((back ?? 0) - targetVal) <= tol
             if !good { ok = false }
-            detail += "A\(slot) \(fmt(base))->\(fmt(targetVal)) rc=\(rc) back=\(fmt(back)); "
+            detail += "\(damageAttrLabel(slot)) \(fmt(base))->\(fmt(targetVal)) rc=\(rc) back=\(fmt(back)); "
         }
         return (ok, detail)
     }
 
     private func restoreExtraAttrsAt(_ target: inout pa_target_t, attrSet: UInt64, baseExtras: [UInt64: Float]) -> (Bool, String) {
-        guard baseExtras.count == extraDamageAttrSlots.count else {
+        guard !baseExtras.isEmpty else {
             return (false, "base extra attr tidak tersimpan")
         }
         var ok = true
         var detail = ""
-        for slot in extraDamageAttrSlots {
-            guard let base = baseExtras[slot] else {
-                ok = false
-                continue
-            }
+        for slot in allExtraDamageAttrSlots {
+            guard let base = baseExtras[slot] else { continue }
             let tol = max(0.01, abs(base) * 0.005)
             if let cur = readAttr(&target, attrSet, slot), cur.isFinite, abs(cur - base) <= tol {
-                detail += "A\(slot) sudah \(fmt(cur)); "
+                detail += "\(damageAttrLabel(slot)) sudah \(fmt(cur)); "
                 continue
             }
             let rc = writeAttrRC(&target, attrSet, slot, base)
             let back = readAttr(&target, attrSet, slot)
             let good = rc == 0 && back != nil && back!.isFinite && abs((back ?? 0) - base) <= tol
             if !good { ok = false }
-            detail += "A\(slot)->\(fmt(base)) rc=\(rc) back=\(fmt(back)); "
+            detail += "\(damageAttrLabel(slot))->\(fmt(base)) rc=\(rc) back=\(fmt(back)); "
         }
         return (ok, detail)
     }
@@ -703,7 +779,7 @@ final class CheatController: ObservableObject {
     }
 
     private func restoreDamageExtraAttrs(_ target: inout pa_target_t, attrSet: UInt64) -> (Bool, String) {
-        guard gBaseDamageExtraAttrSet == attrSet, gBaseDamageExtraAttrs.count == extraDamageAttrSlots.count else {
+        guard gBaseDamageExtraAttrSet == attrSet, !gBaseDamageExtraAttrs.isEmpty else {
             return (false, "base extra attr tidak ada / attrSet berubah")
         }
         let res = restoreExtraAttrsAt(&target, attrSet: attrSet, baseExtras: gBaseDamageExtraAttrs)
@@ -921,7 +997,7 @@ final class CheatController: ObservableObject {
         gSecondaryAttrBases = Dictionary(uniqueKeysWithValues: found.map { ($0.0, $0.1) })
         var msg = "secondary scan ptrs=\(ptrCount) found=\(found.count) reject=\(rejectCount)"
         for (addr, st) in found {
-            msg += " | SEC[\(st.tag)] \(hex(addr)) atk=\(fmt(st.baseAttack)) F=[\(st.rawFactors.map { fmt($0) }.joined(separator: ","))] A13=\(fmt(st.extras[slotPhysDamagePct])) A16=\(fmt(st.extras[slotDamagePct])) A442=\(fmt(st.extras[slotAttackAddition])) A443=\(fmt(st.extras[slotAttackMultiplier]))"
+            msg += " | SEC[\(st.tag)] \(hex(addr)) atk=\(fmt(st.baseAttack)) F=[\(st.rawFactors.map { fmt($0) }.joined(separator: ","))] \(extraAttrSummary(st.extras))"
         }
         if found.isEmpty, !sampleRejects.isEmpty {
             msg += " | rejSec: " + sampleRejects.joined(separator: " ; ")
@@ -930,9 +1006,14 @@ final class CheatController: ObservableObject {
         return msg
     }
 
+    private func extraAttrSummary(_ extras: [UInt64: Float]) -> String {
+        let slots = allExtraDamageAttrSlots.filter { extras[$0] != nil }
+        return slots.map { "\(damageAttrLabel($0))=\(fmt(extras[$0] ?? 0))" }.joined(separator: " ")
+    }
+
     private func ensureDamageExtraCaptured(_ target: inout pa_target_t, attrSet: UInt64) -> (Bool, String) {
-        if gBaseDamageExtraAttrSet == attrSet, gBaseDamageExtraAttrs.count == extraDamageAttrSlots.count {
-            return (true, "cached A13=\(fmt(gBaseDamageExtraAttrs[slotPhysDamagePct])) A16=\(fmt(gBaseDamageExtraAttrs[slotDamagePct])) A442=\(fmt(gBaseDamageExtraAttrs[slotAttackAddition])) A443=\(fmt(gBaseDamageExtraAttrs[slotAttackMultiplier]))")
+        if gBaseDamageExtraAttrSet == attrSet, !gBaseDamageExtraAttrs.isEmpty {
+            return (true, "cached \(extraAttrSummary(gBaseDamageExtraAttrs))")
         }
         gDamageExtraApplied = false
         let cap = captureDamageExtraAttrs(&target, attrSet: attrSet)
@@ -951,7 +1032,7 @@ final class CheatController: ObservableObject {
     private func applyDamageLayers(_ target: inout pa_target_t, attrSet: UInt64, scale: Float, extraFactor: Float) -> (Bool, String) {
         var ok = true
         var detail = ""
-        if gBaseDamageExtraAttrSet == attrSet, gBaseDamageExtraAttrs.count == extraDamageAttrSlots.count {
+        if gBaseDamageExtraAttrSet == attrSet, !gBaseDamageExtraAttrs.isEmpty {
             let ex = writeScaledExtraDamageAttrs(&target, attrSet: attrSet, scale: scale, extraFactor: extraFactor)
             if !ex.0 { ok = false }
             detail += "primaryExtra[\(ex.0 ? "OK" : "GAGAL")] \(ex.1)"
@@ -986,7 +1067,7 @@ final class CheatController: ObservableObject {
     private func restoreDamageLayers(_ target: inout pa_target_t, attrSet: UInt64) -> (Bool, String) {
         var ok = true
         var detail = ""
-        if gBaseDamageExtraAttrSet == attrSet, gBaseDamageExtraAttrs.count == extraDamageAttrSlots.count {
+        if gBaseDamageExtraAttrSet == attrSet, !gBaseDamageExtraAttrs.isEmpty {
             let ex = restoreDamageExtraAttrs(&target, attrSet: attrSet)
             if !ex.0 { ok = false }
             detail += "primaryExtra[\(ex.0 ? "OK" : "GAGAL")] \(ex.1)"
