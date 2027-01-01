@@ -65,6 +65,7 @@ final class CheatController: ObservableObject {
     private var gBaseAttack: Float = 0
     private var gBaseAttackFactors: [Float] = []
     private var gBaseAttackFactorsRaw: [Float] = []
+    private var gBaseAttackFactorsFallback = false
     private var gBaseAttackPctFactors: [Float] = []
     private var gBaseAttackFactorAttrSet: UInt64 = 0
     private var gAppliedDamageScale: Float = 1
@@ -309,6 +310,7 @@ final class CheatController: ObservableObject {
     private func captureAttackFactorBase(_ target: inout pa_target_t, attrSet: UInt64) -> (Bool, String) {
         var values: [Float] = []
         var detail = ""
+        gBaseAttackFactorsFallback = false
         for idx in attackFactorIndices {
             let (v, rc) = readFactorRC(&target, attrSet, idx)
             guard rc == 0, let v else {
@@ -341,6 +343,7 @@ final class CheatController: ObservableObject {
             detail += "FALLBACK F1=Attack[1]=\(fmt(atk)) (raw factor 0) "
             // Jangan simpan raw 0: saat OFF nanti factor malah dipulihkan ke 0.
             gBaseAttackFactorsRaw = values
+            gBaseAttackFactorsFallback = true
         }
         gBaseAttackFactors = values
         gBaseAttackPctFactors = pct
@@ -490,33 +493,48 @@ final class CheatController: ObservableObject {
     // (diisi Execute), +0x1f28 = 4 (diisi Execute), +0x400 = SOURCE wrapper,
     // +0x408 = TARGET wrapper. Tolak CDO/UClass yang wrapper-nya alamat image
     // dan tolak object yang dua wrapper-nya terlalu dekat / factor sampah.
-    private func looksLikeDamageParam(_ target: inout pa_target_t, _ p: UInt64) -> Bool {
-        guard isPtr(p) else { return false }
-        if isInGameImage(p) { return false }
+    private func evaluateDamageParam(_ target: inout pa_target_t, _ p: UInt64, captureReason: Bool) -> (Bool, String) {
+        guard isPtr(p) else { return (false, "") }
+        if isInGameImage(p) { return (false, "") }
         if gImageBase != 0 {
             let (vt, rcVt) = modRead64(&target, p)
-            guard rcVt == 0, isInGameImage(vt) else { return false }
+            guard rcVt == 0, isInGameImage(vt) else { return (false, "") }
         }
         let (src, rcSrc) = modRead64(&target, p + 0x400)
         let (tgt, rcTgt) = modRead64(&target, p + 0x408)
         var wrappersHeap = false
+        var rejectReason = ""
         if rcSrc == 0, rcTgt == 0, isPtr(src), isPtr(tgt),
            !isInGameImage(src), !isInGameImage(tgt), src != tgt {
             let dist = src > tgt ? src - tgt : tgt - src
             // Wrapper source butuh field sampai +0xd0 dan target sampai +0x78;
             // dua object valid tidak mungkin hanya 0x20 terpisah.
-            if dist >= 0x80, snapshotFactorsPlausible(&target, src),
-               snapshotMatchesAttackBase(&target, src, scale: gAppliedDamageScale) {
-                wrappersHeap = true
+            if dist >= 0x80, snapshotFactorsPlausible(&target, src) {
+                if snapshotMatchesAttackBase(&target, src, scale: gAppliedDamageScale) {
+                    wrappersHeap = true
+                } else if captureReason {
+                    var vals: [String] = []
+                    for idx: UInt64 in 1...10 { vals.append(fmt(readSnapAttr(&target, src, idx))) }
+                    var tvals: [String] = []
+                    for idx: UInt64 in 11...16 { tvals.append(fmt(readSnapAttr(&target, tgt, idx))) }
+                    rejectReason = "srcMismatch src=\(hex(src)) srcF=[\(vals.joined(separator: ","))] tgt=\(hex(tgt)) tgtF11..16=[\(tvals.joined(separator: ","))]"
+                }
             }
         }
         let (method, rcMethod) = modRead32(&target, p + 0x628)
         let methodValid = rcMethod == 0 && method >= 1 && method <= 31
         let (m1f28, rc1f28) = modRead32(&target, p + 0x1F28)
         let m1f28Valid = rc1f28 == 0 && m1f28 >= 1 && m1f28 <= 32
-        if wrappersHeap && (methodValid || m1f28Valid) { return true }
-        if methodValid && wrappersHeap { return true }
-        return false
+        if wrappersHeap && (methodValid || m1f28Valid) { return (true, "") }
+        if methodValid && wrappersHeap { return (true, "") }
+        if captureReason, methodValid, !rejectReason.isEmpty {
+            return (false, "rej method=\(method) m1=\(m1f28) rcM1=\(rc1f28) \(rejectReason)")
+        }
+        return (false, "")
+    }
+
+    private func looksLikeDamageParam(_ target: inout pa_target_t, _ p: UInt64) -> Bool {
+        evaluateDamageParam(&target, p, captureReason: false).0
     }
 
     private func scoreDamageParam(_ target: inout pa_target_t, _ p: UInt64) -> Int {
@@ -547,6 +565,7 @@ final class CheatController: ObservableObject {
         var bestField: UInt64 = 0
         var bestLabel = ""
         var candCount = 0
+        var rejects: [String] = []
         while off < total {
             let sz = min(0x400, total - off)
             let (buf, rc) = modReadBulk(&target, pawn + UInt64(off), sz)
@@ -566,19 +585,31 @@ final class CheatController: ObservableObject {
                                 bestField = 0
                                 bestLabel = "pawn+\(hex(UInt64(off + i))) direct=\(hex(v)) score=\(sc)"
                             }
+                        } else if rejects.count < 2 {
+                            let ev = evaluateDamageParam(&target, v, captureReason: true)
+                            if !ev.1.isEmpty {
+                                rejects.append("pawn+\(hex(UInt64(off + i))) direct \(ev.1)")
+                            }
                         }
                         for (field, label) in [(UInt64(0x5F8), "5F8"), (UInt64(0x1F18), "1F18")] {
                             let (p, rcP) = modRead64(&target, v + field)
-                            if rcP == 0, looksLikeDamageParam(&target, p) {
-                                candCount += 1
-                                let sc = scoreDamageParam(&target, p) + 2
-                                if sc > bestScore {
-                                    bestScore = sc
-                                    bestParam = p
-                                    bestComp = v
-                                    bestOffset = UInt64(off + i)
-                                    bestField = field
-                                    bestLabel = "pawn+\(hex(UInt64(off + i))) -> \(label)=\(hex(p)) score=\(sc)"
+                            if rcP == 0, isPtr(p) {
+                                if looksLikeDamageParam(&target, p) {
+                                    candCount += 1
+                                    let sc = scoreDamageParam(&target, p) + 2
+                                    if sc > bestScore {
+                                        bestScore = sc
+                                        bestParam = p
+                                        bestComp = v
+                                        bestOffset = UInt64(off + i)
+                                        bestField = field
+                                        bestLabel = "pawn+\(hex(UInt64(off + i))) -> \(label)=\(hex(p)) score=\(sc)"
+                                    }
+                                } else if rejects.count < 2 {
+                                    let ev = evaluateDamageParam(&target, p, captureReason: true)
+                                    if !ev.1.isEmpty {
+                                        rejects.append("pawn+\(hex(UInt64(off + i))) -> \(label)=\(hex(p)) \(ev.1)")
+                                    }
                                 }
                             }
                         }
@@ -588,10 +619,11 @@ final class CheatController: ObservableObject {
             }
             off += sz
         }
+        let rejectText = rejects.isEmpty ? "" : " | rej: " + rejects.joined(separator: " ; ")
         if bestParam != 0 {
-            return (bestParam, bestComp, bestOffset, bestField, "\(bestLabel) cand=\(candCount)")
+            return (bestParam, bestComp, bestOffset, bestField, "\(bestLabel) cand=\(candCount)\(rejectText)")
         }
-        return (0, 0, 0, 0, "scan pawn tidak ketemu damage param cand=0")
+        return (0, 0, 0, 0, "scan pawn tidak ketemu damage param cand=0\(rejectText)")
     }
 
     private func resolveDamageParamInfo(_ target: inout pa_target_t, pawn: UInt64, allowScan: Bool = true)
@@ -663,7 +695,7 @@ final class CheatController: ObservableObject {
         }
         if allowScan {
             let now = DispatchTime.now().uptimeNanoseconds
-            if lastDamageScanNs == 0 || now &- lastDamageScanNs >= 200_000_000 {
+            if lastDamageScanNs == 0 || now &- lastDamageScanNs >= 500_000_000 {
                 lastDamageScanNs = now
                 let scanned = scanPawnForDamageParam(&target, pawn: pawn)
                 detail += " | scan: \(scanned.detail)"
@@ -752,6 +784,10 @@ final class CheatController: ObservableObject {
             let p5d0 = readDouble(&target, param + 0x5d0)
             let p630 = readDouble(&target, param + 0x630)
             let p670 = readDouble(&target, param + 0x670)
+            let pm628 = modRead32(&target, param + 0x628).0
+            let pm1f28 = modRead32(&target, param + 0x1F28).0
+            let p218 = readDouble(&target, param + 0x218)
+            let p220 = readDouble(&target, param + 0x220)
             var srcFactors: [Float] = []
             var srcMeta: [Float?] = []
             if rcSrc == 0, isPtr(src) {
@@ -785,8 +821,8 @@ final class CheatController: ObservableObject {
             let tgtStr = tgtFactors.map { String(format: "%.2f", $0) }.joined(separator: ",")
             let srcMetaStr = srcMeta.map { fmt($0) }.joined(separator: ",")
             let tgtMetaStr = tgtMeta.map { fmt($0) }.joined(separator: ",")
-            key = "\(hex(param))|\(hex(src))|\(hex(tgt))|\(effAtk ?? -1)|\(dmg ?? -1)|\(mult ?? -1)|\(phys ?? -1)|\(tgtDef)|\(srcFactors)|\(tgtFactors)|\(srcMetaStr)|\(tgtMetaStr)|\(p150 ?? -1)|\(p4c8 ?? -1)|\(p5d0 ?? -1)|\(p630 ?? -1)|\(p670 ?? -1)|\(detail)"
-            text = "[Cheat] combat: param=\(hex(param)) src=\(hex(src)) tgt=\(hex(tgt)) effAtk=\(String(format: "%.2f", effAtk ?? 0)) dmg=\(String(format: "%.2f", dmg ?? 0)) mult=\(String(format: "%.4f", mult ?? 0)) phys=\(String(format: "%.2f", phys ?? 0)) tgtDef=\(String(format: "%.2f", tgtDef)) srcF=[\(srcStr)] tgtF=[\(tgtStr)] srcMeta=[\(srcMetaStr)] tgtMeta=[\(tgtMetaStr)] p150=\(String(format: "%.4f", p150 ?? 0)) p4c8=\(String(format: "%.4f", p4c8 ?? 0)) p5d0=\(String(format: "%.4f", p5d0 ?? 0)) p630=\(String(format: "%.4f", p630 ?? 0)) p670=\(String(format: "%.4f", p670 ?? 0)) | \(detail)"
+            key = "\(hex(param))|\(hex(src))|\(hex(tgt))|\(effAtk ?? -1)|\(dmg ?? -1)|\(mult ?? -1)|\(phys ?? -1)|\(tgtDef)|\(srcFactors)|\(tgtFactors)|\(srcMetaStr)|\(tgtMetaStr)|\(p150 ?? -1)|\(p4c8 ?? -1)|\(p5d0 ?? -1)|\(p630 ?? -1)|\(p670 ?? -1)|\(pm628)|\(pm1f28)|\(p218 ?? -1)|\(p220 ?? -1)|\(detail)"
+            text = "[Cheat] combat: param=\(hex(param)) src=\(hex(src)) tgt=\(hex(tgt)) effAtk=\(String(format: "%.2f", effAtk ?? 0)) dmg=\(String(format: "%.2f", dmg ?? 0)) mult=\(String(format: "%.4f", mult ?? 0)) phys=\(String(format: "%.2f", phys ?? 0)) tgtDef=\(String(format: "%.2f", tgtDef)) srcF=[\(srcStr)] tgtF=[\(tgtStr)] srcMeta=[\(srcMetaStr)] tgtMeta=[\(tgtMetaStr)] method=\(pm628) m1f28=\(pm1f28) min218=\(String(format: "%.4f", p218 ?? 0)) min220=\(String(format: "%.4f", p220 ?? 0)) p150=\(String(format: "%.4f", p150 ?? 0)) p4c8=\(String(format: "%.4f", p4c8 ?? 0)) p5d0=\(String(format: "%.4f", p5d0 ?? 0)) p630=\(String(format: "%.4f", p630 ?? 0)) p670=\(String(format: "%.4f", p670 ?? 0)) | \(detail)"
         }
         let now = DispatchTime.now().uptimeNanoseconds
         guard key != lastCombatDiagKey, now &- lastCombatDiagNs >= 120_000_000 else { return }
@@ -943,7 +979,9 @@ final class CheatController: ObservableObject {
             let reAtk = min(gBaseAttack * reScale, maxDamageValue)
             let baseFactorSum = gBaseAttackFactors.reduce(0, +)
             let rawFactorSum = gBaseAttackFactorsRaw.reduce(0, +)
-            setStatus("[Cheat] reacquire setelah loading: pawn \(hex(oldPawn)) -> \(hex(pawn)), attrSet \(hex(oldAttrSet)) -> \(hex(attrSet)); baseAttack=\(fmt(gBaseAttack)) rawFactorSum=\(fmt(rawFactorSum)) usedFactorSum=\(fmt(baseFactorSum)) scale=\(fmt(reScale)) scaledAttack=\(fmt(reAtk)) attackComp=\(hex(attackForLog)) param=\(hex(paramForLog)) snapshot=\(hex(snapForLog)); cheat diaktifkan ulang")
+            let usedFStr = gBaseAttackFactors.map { fmt($0) }.joined(separator: ",")
+            let rawFStr = gBaseAttackFactorsRaw.map { fmt($0) }.joined(separator: ",")
+            setStatus("[Cheat] reacquire setelah loading: pawn \(hex(oldPawn)) -> \(hex(pawn)), attrSet \(hex(oldAttrSet)) -> \(hex(attrSet)); baseAttack=\(fmt(gBaseAttack)) baseF=[\(usedFStr)] rawF=[\(rawFStr)] fallback=\(gBaseAttackFactorsFallback) rawFactorSum=\(fmt(rawFactorSum)) usedFactorSum=\(fmt(baseFactorSum)) scale=\(fmt(reScale)) scaledAttack=\(fmt(reAtk)) attackComp=\(hex(attackForLog)) param=\(hex(paramForLog)) snapshot=\(hex(snapForLog)); cheat diaktifkan ulang")
         } else if lastPawn == 0 {
             lastPawn = pawn
             lastAttrSet = attrSet
@@ -985,9 +1023,15 @@ final class CheatController: ObservableObject {
             gAppliedDamageScale = scale
             let scaledAttack = min(gBaseAttack * scale, maxDamageValue)
             if writeAttrRC(&target, attrSet, slotAttack, scaledAttack) != 0 { writeFailed = true }
+            var attrNow = "attrAtkNow=\(fmt(readAttr(&target, attrSet, slotAttack))) attrFNow=["
+            for idx: UInt64 in 1...10 {
+                attrNow += fmt(readFactor(&target, attrSet, idx))
+                if idx < 10 { attrNow += "," }
+            }
+            attrNow += "] baseFallback=\(gBaseAttackFactorsFallback)"
             let dp = resolveDamageParamInfo(&target, pawn: pawn)
             let sync = syncScaledSnapshot(&target, param: dp.param, scale: scale)
-            var combatDetail = dp.detail
+            var combatDetail = attrNow + " | " + dp.detail
             if dp.param != 0 {
                 combatDetail += " | snapshotSync=\(sync.0 ? "OK" : "FAIL(non-fatal)") \(sync.1)"
                 if !sync.0 {
@@ -1592,6 +1636,7 @@ final class CheatController: ObservableObject {
             gBaseAttackFactorsRaw = []
             gBaseAttackPctFactors = []
             gBaseAttackFactorAttrSet = 0
+            gBaseAttackFactorsFallback = false
             gAppliedDamageScale = 1
             gDamageParam = 0
             gAttackComp = 0
