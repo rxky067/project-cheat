@@ -72,6 +72,7 @@ final class CheatController: ObservableObject {
     private var gDamageParam: UInt64 = 0
     private var lastDamageScanNs: UInt64 = 0
     private var gImageBase: UInt64 = 0
+    private var gImageSize: UInt64 = 0
     private var gBaseSnapshotAttack: Float = 0
     private var gSnapshotAttackValid = false
     private var lastPawn: UInt64 = 0
@@ -416,29 +417,63 @@ final class CheatController: ObservableObject {
         return (ok, detail)
     }
 
-    // UArashiDamageComputationParameter: object dengan +0x1f28 = method
-    // (diisi 4 oleh Execute), +0x400 = SOURCE wrapper, +0x408 = TARGET wrapper.
+    private func isInGameImage(_ addr: UInt64) -> Bool {
+        guard gImageBase != 0 else { return false }
+        let span: UInt64 = gImageSize != 0 ? gImageSize : 0x20000000
+        return addr >= gImageBase && addr < gImageBase + span
+    }
+
+    // UArashiDamageComputationParameter: object dengan +0x628 = method
+    // (diisi Execute), +0x1f28 = 4 (diisi Execute), +0x400 = SOURCE wrapper,
+    // +0x408 = TARGET wrapper. Tolak CDO/UClass yang wrapper-nya alamat image.
     private func looksLikeDamageParam(_ target: inout pa_target_t, _ p: UInt64) -> Bool {
         guard isPtr(p) else { return false }
+        if isInGameImage(p) { return false }
         if gImageBase != 0 {
             let (vt, rcVt) = modRead64(&target, p)
-            guard rcVt == 0, vt >= gImageBase, vt < gImageBase + 0x20000000 else { return false }
+            guard rcVt == 0, isInGameImage(vt) else { return false }
         }
-        let (method, rcMethod) = modRead32(&target, p + 0x1F28)
-        if rcMethod == 0, method >= 1, method <= 32 { return true }
         let (src, rcSrc) = modRead64(&target, p + 0x400)
         let (tgt, rcTgt) = modRead64(&target, p + 0x408)
-        if rcSrc == 0, rcTgt == 0, isPtr(src), isPtr(tgt) { return true }
+        var wrappersHeap = false
+        if rcSrc == 0, rcTgt == 0, isPtr(src), isPtr(tgt) {
+            if !isInGameImage(src) && !isInGameImage(tgt) { wrappersHeap = true }
+        }
+        let (method, rcMethod) = modRead32(&target, p + 0x628)
+        let methodValid = rcMethod == 0 && method >= 1 && method <= 31
+        let (m1f28, rc1f28) = modRead32(&target, p + 0x1F28)
+        let m1f28Valid = rc1f28 == 0 && m1f28 >= 1 && m1f28 <= 32
+        if wrappersHeap && (methodValid || m1f28Valid) { return true }
+        if methodValid && wrappersHeap { return true }
         return false
+    }
+
+    private func scoreDamageParam(_ target: inout pa_target_t, _ p: UInt64) -> Int {
+        var score = 0
+        let (method, rcMethod) = modRead32(&target, p + 0x628)
+        if rcMethod == 0, method >= 1, method <= 31 { score += 4 }
+        let (m1f28, rc1f28) = modRead32(&target, p + 0x1F28)
+        if rc1f28 == 0, m1f28 >= 1, m1f28 <= 32 { score += 1 }
+        let (src, rcSrc) = modRead64(&target, p + 0x400)
+        let (tgt, rcTgt) = modRead64(&target, p + 0x408)
+        if rcSrc == 0, rcTgt == 0, isPtr(src), isPtr(tgt),
+           !isInGameImage(src), !isInGameImage(tgt) { score += 2 }
+        return score
     }
 
     // Cari object attack component di pointer langsung pawn, lalu ambil
     // damage parameter lewat +0x5F8 (dipakai ExecuteDamage) atau +0x1F18
-    // (cache UArashiNativeAdventurerAttackComponent).
+    // (cache UArashiNativeAdventurerAttackComponent). Kumpulkan kandidat,
+    // pilih skor tertinggi, jangan berhenti di false positive CDO.
     private func scanPawnForDamageParam(_ target: inout pa_target_t, pawn: UInt64)
         -> (param: UInt64, attackComp: UInt64, detail: String) {
         let total = 0x1400
         var off = 0
+        var bestParam: UInt64 = 0
+        var bestComp: UInt64 = 0
+        var bestScore = 0
+        var bestLabel = ""
+        var candCount = 0
         while off < total {
             let sz = min(0x400, total - off)
             let (buf, rc) = modReadBulk(&target, pawn + UInt64(off), sz)
@@ -448,12 +483,26 @@ final class CheatController: ObservableObject {
                     let v = readU64LE(buf, i)
                     if isPtr(v), v != pawn {
                         if looksLikeDamageParam(&target, v) {
-                            return (v, 0, "pawn+\(hex(UInt64(off + i))) direct=\(hex(v))")
+                            candCount += 1
+                            let sc = scoreDamageParam(&target, v) + 1
+                            if sc > bestScore {
+                                bestScore = sc
+                                bestParam = v
+                                bestComp = 0
+                                bestLabel = "pawn+\(hex(UInt64(off + i))) direct=\(hex(v)) score=\(sc)"
+                            }
                         }
                         for (field, label) in [(UInt64(0x5F8), "5F8"), (UInt64(0x1F18), "1F18")] {
                             let (p, rcP) = modRead64(&target, v + field)
                             if rcP == 0, looksLikeDamageParam(&target, p) {
-                                return (p, v, "pawn+\(hex(UInt64(off + i))) -> \(label)=\(hex(p))")
+                                candCount += 1
+                                let sc = scoreDamageParam(&target, p) + 2
+                                if sc > bestScore {
+                                    bestScore = sc
+                                    bestParam = p
+                                    bestComp = v
+                                    bestLabel = "pawn+\(hex(UInt64(off + i))) -> \(label)=\(hex(p)) score=\(sc)"
+                                }
                             }
                         }
                     }
@@ -462,7 +511,10 @@ final class CheatController: ObservableObject {
             }
             off += sz
         }
-        return (0, 0, "scan pawn tidak ketemu damage param")
+        if bestParam != 0 {
+            return (bestParam, bestComp, "\(bestLabel) cand=\(candCount)")
+        }
+        return (0, 0, "scan pawn tidak ketemu damage param cand=0")
     }
 
     private func resolveDamageParamInfo(_ target: inout pa_target_t, pawn: UInt64, allowScan: Bool = true)
@@ -788,8 +840,16 @@ final class CheatController: ObservableObject {
             let scaledAttack = min(gBaseAttack * scale, maxDamageValue)
             if writeAttrRC(&target, attrSet, slotAttack, scaledAttack) != 0 { writeFailed = true }
             let dp = resolveDamageParamInfo(&target, pawn: pawn)
-            if !syncScaledSnapshot(&target, param: dp.param, scale: scale) { writeFailed = true }
-            logCombatDiagnostics(&target, param: dp.param, pawn: pawn, detail: dp.detail)
+            let syncOK = syncScaledSnapshot(&target, param: dp.param, scale: scale)
+            var combatDetail = dp.detail
+            if dp.param != 0 {
+                combatDetail += syncOK ? " | snapshotSync=OK" : " | snapshotSync=FAIL(non-fatal)"
+            } else if !syncOK {
+                combatDetail += " | snapshotSync=FAIL(non-fatal)"
+            }
+            // Sync snapshot gagal TIDAK boleh reset lastAttrSet / gDamageParam,
+            // supaya baseAttack tidak inflate berulang saat wrapper masih transisi.
+            logCombatDiagnostics(&target, param: dp.param, pawn: pawn, detail: combatDetail)
         }
 
         if writeFailed {
@@ -962,6 +1022,7 @@ final class CheatController: ObservableObject {
             return nil
         }
         gImageBase = base
+        gImageSize = size
         return (target, base)
     }
 
@@ -984,6 +1045,7 @@ final class CheatController: ObservableObject {
             return (target, 0, 0, step, "image \(gameImageName) tidak ditemukan rc=\(rcFind)")
         }
         gImageBase = base
+        gImageSize = size
         return (target, base, size, step, nil)
     }
 
