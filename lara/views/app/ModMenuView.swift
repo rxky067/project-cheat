@@ -258,9 +258,13 @@ struct ModMenuView: View {
                 }
             }
         }
-        .onAppear { store.syncRuntime(proc: expectedProc) }
+        .onAppear {
+            store.syncRuntime(proc: expectedProc)
+            cheat.syncTarget(pid: pid, expectedProc: expectedProc)
+        }
         .onChange(of: expectedProc) { newProc in
             store.syncRuntime(proc: newProc)
+            cheat.syncTarget(pid: pid, expectedProc: newProc)
         }
 
     }
@@ -557,7 +561,7 @@ struct ModMenuView: View {
 
             func hx(_ v: UInt64) -> String { "0x" + String(v, radix: 16) }
             var lines: [String] = []
-            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=92")
+            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=93")
 
             let gworldAddr = base + 0xCE4F450
             let (gworldRaw, rcGW) = modRead64(&target, gworldAddr)

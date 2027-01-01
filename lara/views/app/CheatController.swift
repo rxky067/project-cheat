@@ -47,6 +47,7 @@ final class CheatController: ObservableObject {
     private let queue = DispatchQueue(label: "com.roooot.lara.cheat")
     private let pauseLock = NSLock()
     private var pausedForBackground = false
+    private var targetResetInProgress = false
     private var timer: DispatchSourceTimer?
     private var keepAliveHeld = false
     private var sessionKeepAlive = false
@@ -84,6 +85,7 @@ final class CheatController: ObservableObject {
     private var lastGameInstance: UInt64 = 0
     private var pendingPawn: UInt64 = 0
     private var pendingAttrSet: UInt64 = 0
+    private var pendingSinceNs: UInt64 = 0
     private var lastAttrScanNs: UInt64 = 0
     private var lastApplyError: String = ""
     private var lastCombatDiagKey: String = ""
@@ -214,6 +216,80 @@ final class CheatController: ObservableObject {
         }
     }
 
+    // Dipanggil ModMenuView saat attach/target berubah. Kalau ini proses game
+    // baru (restart), jangan bawa toggle/cache lama: timer lama bisa nulis ke
+    // pid yang sudah mati atau ke proses baru dengan base pointer basi.
+    func syncTarget(pid: Int32, expectedProc: UInt64) {
+        guard pid > 0, expectedProc != 0 else { return }
+        let changed = self.expectedProc != 0 && (self.expectedProc != expectedProc || self.targetPid != pid)
+        if !changed {
+            self.targetPid = pid
+            self.expectedProc = expectedProc
+            return
+        }
+        let oldPid = self.targetPid
+        let oldProc = self.expectedProc
+        pauseLock.lock()
+        targetResetInProgress = true
+        pauseLock.unlock()
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.resetStateForTargetChange()
+            self.targetPid = pid
+            self.expectedProc = expectedProc
+            self.setStatus("[Cheat] target game berubah pid=\(oldPid) proc=\(self.hex(oldProc)) -> pid=\(pid) proc=\(self.hex(expectedProc)); reset semua toggle/cache")
+            self.pauseLock.lock()
+            self.targetResetInProgress = false
+            self.pauseLock.unlock()
+            DispatchQueue.main.async {
+                self.invincibleOn = false
+                self.unlimitedStaminaOn = false
+                self.damage2xOn = false
+                self.teleportOn = false
+                self.syncRuntime()
+            }
+        }
+    }
+
+    private func resetStateForTargetChange() {
+        invincibleFlagOn = false
+        unlimitedStaminaEnabled = false
+        damage2xEnabled = false
+        teleportEnabled = false
+        invincibleOriginal = nil
+        invincibleAttrOriginal = nil
+        isInvincibleAttrOriginal = nil
+        maxHealthOriginal = nil
+        healthOriginal = nil
+        gBaseAttack = 0
+        gBaseAttackFactors = []
+        gBaseAttackFactorsRaw = []
+        gBaseAttackFactorsFallback = false
+        gBaseAttackPctFactors = []
+        gBaseAttackFactorAttrSet = 0
+        gAppliedDamageScale = 1
+        gAttackComp = 0
+        gDamageParam = 0
+        gDamageParamPawnOffset = 0
+        gDamageParamFieldOffset = 0
+        lastDamageScanNs = 0
+        gImageBase = 0
+        gImageSize = 0
+        gBaseSnapshotAttack = 0
+        gSnapshotAttackValid = false
+        lastPawn = 0
+        lastAttrSet = 0
+        lastController = 0
+        lastGameInstance = 0
+        pendingPawn = 0
+        pendingAttrSet = 0
+        pendingSinceNs = 0
+        lastAttrScanNs = 0
+        lastApplyError = ""
+        lastCombatDiagKey = ""
+        lastCombatDiagNs = 0
+    }
+
     private func ensureKeepAlive() {
         sessionKeepAlive = true
         if !kaenabled {
@@ -264,6 +340,17 @@ final class CheatController: ObservableObject {
 
     private func writeAttr(_ target: inout pa_target_t, _ attrSet: UInt64, _ slot: UInt64, _ value: Float) {
         _ = writeAttrRC(&target, attrSet, slot, value)
+    }
+
+    // Timer 50ms tidak perlu hammer write kalau nilainya sudah benar.
+    // Selain hemat, ini mengecilkan jendela korupsi kalau objek transisi
+    // sedang dibongkar game saat loading/pindah mode.
+    private func writeAttrIfNeeded(_ target: inout pa_target_t, _ attrSet: UInt64, _ slot: UInt64, _ value: Float) -> Int32 {
+        if let cur = readAttr(&target, attrSet, slot) {
+            let tol = max(0.01, abs(value) * 0.005)
+            if abs(cur - value) <= tol { return 0 }
+        }
+        return writeAttrRC(&target, attrSet, slot, value)
     }
 
     // Combat snapshot: pawn+0x5F8 -> damage parameter, +0x400 -> ArashiCombatAttributeSnapshotWrapper.
@@ -395,9 +482,14 @@ final class CheatController: ObservableObject {
         for (i, idx) in attackFactorIndices.enumerated() {
             let base = gBaseAttackFactors[i]
             let targetVal = min(base * scale, maxDamageValue)
+            let tol = max(0.01, abs(targetVal) * 0.005)
+            let (cur, rcCur) = readFactorRC(&target, attrSet, idx)
+            if rcCur == 0, let cur, abs(cur - targetVal) <= tol {
+                detail += "F\(idx) sudah \(fmt(cur)); "
+                continue
+            }
             let rc = writeFactorRC(&target, attrSet, idx, targetVal)
             let (back, rcBack) = readFactorRC(&target, attrSet, idx)
-            let tol = max(0.01, abs(targetVal) * 0.005)
             let good = rc == 0 && rcBack == 0 && back != nil && abs((back ?? 0) - targetVal) <= tol
             if !good { ok = false }
             detail += "F\(idx) \(fmt(base))x\(fmt(scale))=\(fmt(targetVal)) rc=\(rc) back=\(fmt(back)); "
@@ -881,8 +973,9 @@ final class CheatController: ObservableObject {
         guard hasActiveCheat else { return }
         pauseLock.lock()
         let paused = pausedForBackground
+        let resetting = targetResetInProgress
         pauseLock.unlock()
-        if paused { return }
+        if paused || resetting { return }
         guard let attached = attachGame() else { return }
         var target = attached.0
         let base = attached.1
@@ -933,30 +1026,37 @@ final class CheatController: ObservableObject {
         // Jangan percaya lastAttrSet cache: saat masuk mode baru (Challenge)
         // game bisa swap attrSet; nulis ke pointer lama = no effect / crash.
         let now = DispatchTime.now().uptimeNanoseconds
-        let allowScan = lastAttrScanNs == 0 || now &- lastAttrScanNs >= 100_000_000
-        let attr = resolveAttrSetInfo(&target, pawn: pawn, allowScan: allowScan)
+        // Timer hanya boleh lewat chain resmi pawn+0xFA0 -> comp+0xD8.
+        // Scan fallback pawn bisa nemu object lain saat transisi; lebih aman
+        // tunggu retry tick berikutnya daripada nulis ke kandidat salah.
+        let attr = resolveAttrSetInfo(&target, pawn: pawn, allowScan: false)
         attrSet = attr.0
         attrDetail = attr.1
         guard attrSet != 0 else {
             pendingPawn = 0
             pendingAttrSet = 0
+            pendingSinceNs = 0
             logApplyErrorOnce("attrSet belum ketemu saat reapply pawn=\(hex(pawn)): \(attrDetail)")
             return
         }
         lastApplyError = ""
 
-        // Transisi loading/endhunt bisa bikin pointer pawn/attrSet baru masih
-        // setengah jadi. Tunggu 1 tick (50ms) konfirmasi pointer yang sama
-        // sebelum capture base & menulis cheat, biar tidak menulis ke objek salah.
+        // Transisi loading/endhunt/Adventure bisa bikin pointer pawn/attrSet
+        // baru masih setengah jadi. Wajib pointer yang sama stabil 400ms
+        // sebelum capture base & menulis cheat.
         if lastPawn != 0, (pawn != lastPawn || attrSet != lastAttrSet) {
             if pendingPawn != pawn || pendingAttrSet != attrSet {
                 pendingPawn = pawn
                 pendingAttrSet = attrSet
+                pendingSinceNs = now
+                logApplyErrorOnce("target berubah, tunggu stabil 400ms: pawn=\(hex(pawn)) attrSet=\(hex(attrSet))")
                 return
             }
+            if now &- pendingSinceNs < 400_000_000 { return }
         }
         pendingPawn = 0
         pendingAttrSet = 0
+        pendingSinceNs = 0
 
         // Loading screen / pindah map bisa membuat pawn & attrSet baru.
         // Reacquire base value dari pawn baru sebelum menulis cheat lagi.
@@ -999,20 +1099,24 @@ final class CheatController: ObservableObject {
             // Perilaku health dari commit ab4b9fe: Health[241] selalu diisi
             // MaxHealth[3] (tetap 100), tidak diubah jadi 9999999. Flags
             // Invincible bikin player tidak mati walau kena hit raksasa.
-            var one: UInt8 = 1
-            if pr_write_buf(&target, pawn + 0x260, &one, 1) != 0 { writeFailed = true }
-            if writeAttrRC(&target, attrSet, slotInvincible, 1) != 0 { writeFailed = true }
-            if writeAttrRC(&target, attrSet, slotIsInvincible, 1) != 0 { writeFailed = true }
+            var flagNow: UInt8 = 0
+            let rcReadFlag = pr_read_buf(&target, pawn + 0x260, &flagNow, 1)
+            if rcReadFlag != 0 || flagNow != 1 {
+                var one: UInt8 = 1
+                if pr_write_buf(&target, pawn + 0x260, &one, 1) != 0 { writeFailed = true }
+            }
+            if writeAttrIfNeeded(&target, attrSet, slotInvincible, 1) != 0 { writeFailed = true }
+            if writeAttrIfNeeded(&target, attrSet, slotIsInvincible, 1) != 0 { writeFailed = true }
             if let maxH = readAttr(&target, attrSet, slotMaxHealth), maxH.isFinite, maxH > 0 {
-                if writeAttrRC(&target, attrSet, slotHealth, maxH) != 0 { writeFailed = true }
+                if writeAttrIfNeeded(&target, attrSet, slotHealth, maxH) != 0 { writeFailed = true }
             } else {
                 writeFailed = true
             }
         }
 
         if unlimitedStaminaEnabled {
-            if writeAttrRC(&target, attrSet, slotStaminaMax, 9999) != 0 { writeFailed = true }
-            if writeAttrRC(&target, attrSet, slotStamina, 9999) != 0 { writeFailed = true }
+            if writeAttrIfNeeded(&target, attrSet, slotStaminaMax, 9999) != 0 { writeFailed = true }
+            if writeAttrIfNeeded(&target, attrSet, slotStamina, 9999) != 0 { writeFailed = true }
         }
 
         if damage2xEnabled, gBaseAttack > 0 {
@@ -1029,7 +1133,7 @@ final class CheatController: ObservableObject {
             let scale = effectiveDamageScale(for: gDamageMultiplier)
             gAppliedDamageScale = scale
             let scaledAttack = min(gBaseAttack * scale, maxDamageValue)
-            if writeAttrRC(&target, attrSet, slotAttack, scaledAttack) != 0 { writeFailed = true }
+            if writeAttrIfNeeded(&target, attrSet, slotAttack, scaledAttack) != 0 { writeFailed = true }
             var attrNow = "attrAtkNow=\(fmt(readAttr(&target, attrSet, slotAttack))) attrFNow=["
             for idx: UInt64 in 1...10 {
                 attrNow += fmt(readFactor(&target, attrSet, idx))
@@ -1059,6 +1163,7 @@ final class CheatController: ObservableObject {
             lastAttrSet = 0
             pendingPawn = 0
             pendingAttrSet = 0
+            pendingSinceNs = 0
             gDamageParam = 0
             gAttackComp = 0
             logApplyErrorOnce("write cheat gagal saat transisi; tunggu reacquire pawn/attrSet")
@@ -1108,6 +1213,12 @@ final class CheatController: ObservableObject {
               atk.isFinite, atk >= 1, atk <= maxDamageValue * 1.01 else { return false }
         guard let sta = readAttr(&target, attrSet, slotStaminaMax),
               sta.isFinite, sta >= 1, sta <= 10_000_000 else { return false }
+        // Factor array ikut divalidasi supaya object random yang kebetulan
+        // punya 3 float slot bukan dianggap attrSet.
+        for idx: UInt64 in 1...10 {
+            guard let f = readFactor(&target, attrSet, idx),
+                  f.isFinite, abs(f) <= 1_000_000_000_000 else { return false }
+        }
         return true
     }
 
@@ -1536,6 +1647,7 @@ final class CheatController: ObservableObject {
             lastAttrSet = 0
             pendingPawn = 0
             pendingAttrSet = 0
+            pendingSinceNs = 0
             lines.append("step6b write gagal; timer akan reacquire pawn/attrSet")
         }
         let tol = max(1.0, targetAttack * 0.05)
