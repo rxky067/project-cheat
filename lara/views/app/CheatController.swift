@@ -402,6 +402,33 @@ final class CheatController: ObservableObject {
         return (ok, detail)
     }
 
+    private func restoreSnapshotFactors(_ target: inout pa_target_t, snapshot: UInt64) -> (Bool, String) {
+        guard snapshot != 0, gBaseAttackFactors.count == attackFactorIndices.count else {
+            return (false, "snapshot/base tidak ada")
+        }
+        guard snapshotFactorsPlausible(&target, snapshot) else {
+            return (false, "snapshot factor tidak valid")
+        }
+        let restoreValues = gBaseAttackFactorsRaw.count == attackFactorIndices.count ? gBaseAttackFactorsRaw : gBaseAttackFactors
+        var ok = true
+        var detail = ""
+        for (i, idx) in attackFactorIndices.enumerated() {
+            let want = restoreValues[i]
+            let (cur, rcCur) = readSnapAttrRC(&target, snapshot, idx)
+            let tol = max(0.01, abs(want) * 0.01)
+            if rcCur == 0, let cur, abs(cur - want) <= tol {
+                detail += "SF\(idx) sudah \(fmt(cur)); "
+                continue
+            }
+            let rc = writeSnapAttrRC(&target, snapshot, idx, want)
+            let (back, rcBack) = readSnapAttrRC(&target, snapshot, idx)
+            let good = rc == 0 && rcBack == 0 && back != nil && abs((back ?? 0) - want) <= tol
+            if !good { ok = false }
+            detail += "SF\(idx)->\(fmt(want)) rc=\(rc) back=\(fmt(back)); "
+        }
+        return (ok, detail)
+    }
+
     private func restoreAttackFactors(_ target: inout pa_target_t, attrSet: UInt64) -> (Bool, String) {
         guard gBaseAttackFactors.count == attackFactorIndices.count else {
             return (false, "base factor tidak tersimpan")
@@ -1556,6 +1583,8 @@ final class CheatController: ObservableObject {
             let rcAttr = writeAttrRC(&target, attrSet, slotAttack, baseAtk)
             let backAttr = readAttr(&target, attrSet, slotAttack)
             lines.append("step7 restore attrSet Attack[1]=\(fmt(baseAtk)) rc=\(rcAttr) readback=\(fmt(backAttr))")
+            let snapRestore = restoreSnapshotFactors(&target, snapshot: snapshot)
+            lines.append("step8 restore factor snapshot source: \(snapRestore.0 ? "OK" : "GAGAL/skip") \(snapRestore.1)")
 
             damage2xEnabled = false
             gSnapshotAttackValid = false
@@ -1566,8 +1595,9 @@ final class CheatController: ObservableObject {
             gAppliedDamageScale = 1
             gDamageParam = 0
             gAttackComp = 0
+            lastDamageScanNs = 0
             let ok = rcAttr == 0 && factorRestore.0
-            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(multiplier) OFF (factor array + Attack[1] dipulihkan)")
+            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(multiplier) OFF (factor array + Attack[1] + snapshot dipulihkan)")
         }
         setStatus(lines.joined(separator: "\n"))
     }
