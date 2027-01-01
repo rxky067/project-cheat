@@ -642,9 +642,9 @@ final class CheatController: ObservableObject {
         let (m1f28, rc1f28) = modRead32(&target, p + 0x1F28)
         let m1f28Strong = rc1f28 == 0 && (m1f28 == 3 || m1f28 == 4)
         let m1f28Notable = rc1f28 == 0 && m1f28 >= 1 && m1f28 <= 32
-        let notable = methodValid || m1f28Notable
         var wrappersOK = false
         var rejectReason = ""
+        var heapWrappers = false
         if rcSrc != 0 || rcTgt != 0 || !isPtr(src) || !isPtr(tgt) || src == tgt {
             rejectReason = "ptr wrapper invalid src=\(hex(src)) rc=\(rcSrc) tgt=\(hex(tgt)) rc=\(rcTgt)"
         } else {
@@ -653,7 +653,10 @@ final class CheatController: ObservableObject {
             // dua object valid tidak mungkin hanya 0x20 terpisah.
             if dist < 0x80 {
                 rejectReason = "wrapper terlalu dekat dist=\(hex(dist)) src=\(hex(src)) tgt=\(hex(tgt))"
+            } else if isInGameImage(src) || isInGameImage(tgt) {
+                rejectReason = "wrapper di image src=\(hex(src)) tgt=\(hex(tgt))"
             } else {
+                heapWrappers = true
                 let srcChk = snapshotWrapperFacts(&target, src, label: "src")
                 if !srcChk.0 {
                     rejectReason = "\(srcChk.1) method=\(method) m1f28=\(m1f28)"
@@ -675,12 +678,14 @@ final class CheatController: ObservableObject {
                 }
             }
         }
+        let notable = methodValid || m1f28Notable || heapWrappers
         if wrappersOK && (methodValid || m1f28Strong) { return (true, "") }
         if captureReason, notable {
+            let prefix = "rej method=\(method) m1=\(m1f28) rcM1=\(rc1f28) heapWrappers=\(heapWrappers)"
             if !rejectReason.isEmpty {
-                return (false, "rej method=\(method) m1=\(m1f28) rcM1=\(rc1f28) \(rejectReason)")
+                return (false, "\(prefix) \(rejectReason)")
             }
-            return (false, "rej method=\(method) m1=\(m1f28) rcM1=\(rc1f28) indikator Execute tidak cocok methodValid=\(methodValid) m1Strong=\(m1f28Strong)")
+            return (false, "\(prefix) indikator Execute tidak cocok methodValid=\(methodValid) m1Strong=\(m1f28Strong)")
         }
         return (false, "")
     }
@@ -708,7 +713,9 @@ final class CheatController: ObservableObject {
     // pilih skor tertinggi, jangan berhenti di false positive CDO.
     private func scanPawnForDamageParam(_ target: inout pa_target_t, pawn: UInt64)
         -> (param: UInt64, attackComp: UInt64, offset: UInt64, field: UInt64, detail: String) {
-        let total = 0x1400
+        // 0x2000 biar field attack/param yang agak jauh (dulu 0x1048/0x10c0/
+        // 0x11e8/0x12e0) tetap kelihatan, termasuk varian Challenge.
+        let total = 0x2000
         var off = 0
         var bestParam: UInt64 = 0
         var bestComp: UInt64 = 0
@@ -717,7 +724,8 @@ final class CheatController: ObservableObject {
         var bestField: UInt64 = 0
         var bestLabel = ""
         var candCount = 0
-        var rejects: [String] = []
+        var heapRejects: [String] = []
+        var otherRejects: [String] = []
         while off < total {
             let sz = min(0x400, total - off)
             let (buf, rc) = modReadBulk(&target, pawn + UInt64(off), sz)
@@ -726,7 +734,8 @@ final class CheatController: ObservableObject {
                 while i + 8 <= sz {
                     let v = readU64LE(buf, i)
                     if isPtr(v), v != pawn {
-                        if looksLikeDamageParam(&target, v) {
+                        let evDirect = evaluateDamageParam(&target, v, captureReason: true)
+                        if evDirect.0 {
                             candCount += 1
                             let sc = scoreDamageParam(&target, v) + 1
                             if sc > bestScore {
@@ -737,16 +746,19 @@ final class CheatController: ObservableObject {
                                 bestField = 0
                                 bestLabel = "pawn+\(hex(UInt64(off + i))) direct=\(hex(v)) score=\(sc)"
                             }
-                        } else if rejects.count < 4 {
-                            let ev = evaluateDamageParam(&target, v, captureReason: true)
-                            if !ev.1.isEmpty {
-                                rejects.append("pawn+\(hex(UInt64(off + i))) direct \(ev.1)")
+                        } else if !evDirect.1.isEmpty {
+                            let line = "pawn+\(hex(UInt64(off + i))) direct \(evDirect.1)"
+                            if evDirect.1.contains("heapWrappers=true") {
+                                if heapRejects.count < 12 { heapRejects.append(line) }
+                            } else if otherRejects.count < 4 {
+                                otherRejects.append(line)
                             }
                         }
                         for (field, label) in [(UInt64(0x5F8), "5F8"), (UInt64(0x1F18), "1F18")] {
                             let (p, rcP) = modRead64(&target, v + field)
                             if rcP == 0, isPtr(p) {
-                                if looksLikeDamageParam(&target, p) {
+                                let evField = evaluateDamageParam(&target, p, captureReason: true)
+                                if evField.0 {
                                     candCount += 1
                                     let sc = scoreDamageParam(&target, p) + 2
                                     if sc > bestScore {
@@ -757,10 +769,12 @@ final class CheatController: ObservableObject {
                                         bestField = field
                                         bestLabel = "pawn+\(hex(UInt64(off + i))) -> \(label)=\(hex(p)) score=\(sc)"
                                     }
-                                } else if rejects.count < 4 {
-                                    let ev = evaluateDamageParam(&target, p, captureReason: true)
-                                    if !ev.1.isEmpty {
-                                        rejects.append("pawn+\(hex(UInt64(off + i))) -> \(label)=\(hex(p)) \(ev.1)")
+                                } else if !evField.1.isEmpty {
+                                    let line = "pawn+\(hex(UInt64(off + i))) -> \(label)=\(hex(p)) \(evField.1)"
+                                    if evField.1.contains("heapWrappers=true") {
+                                        if heapRejects.count < 12 { heapRejects.append(line) }
+                                    } else if otherRejects.count < 4 {
+                                        otherRejects.append(line)
                                     }
                                 }
                             }
@@ -771,6 +785,7 @@ final class CheatController: ObservableObject {
             }
             off += sz
         }
+        let rejects = heapRejects + otherRejects
         let rejectText = rejects.isEmpty ? "" : " | rej: " + rejects.joined(separator: " ; ")
         if bestParam != 0 {
             return (bestParam, bestComp, bestOffset, bestField, "\(bestLabel) cand=\(candCount)\(rejectText)")
