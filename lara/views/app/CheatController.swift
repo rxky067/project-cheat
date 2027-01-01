@@ -423,9 +423,21 @@ final class CheatController: ObservableObject {
         return addr >= gImageBase && addr < gImageBase + span
     }
 
+    // Snapshot wrapper valid kalau factor array di wrapper+0x28 terbaca,
+    // finite, dan tidak berupa sampah raksasa (contoh 3e37 dari object salah).
+    private func snapshotFactorsPlausible(_ target: inout pa_target_t, _ wrapper: UInt64) -> Bool {
+        guard isPtr(wrapper) else { return false }
+        for idx: UInt64 in 1...5 {
+            guard let v = readSnapAttr(&target, wrapper, idx),
+                  v.isFinite, abs(v) <= 1_000_000_000_000 else { return false }
+        }
+        return true
+    }
+
     // UArashiDamageComputationParameter: object dengan +0x628 = method
     // (diisi Execute), +0x1f28 = 4 (diisi Execute), +0x400 = SOURCE wrapper,
-    // +0x408 = TARGET wrapper. Tolak CDO/UClass yang wrapper-nya alamat image.
+    // +0x408 = TARGET wrapper. Tolak CDO/UClass yang wrapper-nya alamat image
+    // dan tolak object yang dua wrapper-nya terlalu dekat / factor sampah.
     private func looksLikeDamageParam(_ target: inout pa_target_t, _ p: UInt64) -> Bool {
         guard isPtr(p) else { return false }
         if isInGameImage(p) { return false }
@@ -436,8 +448,14 @@ final class CheatController: ObservableObject {
         let (src, rcSrc) = modRead64(&target, p + 0x400)
         let (tgt, rcTgt) = modRead64(&target, p + 0x408)
         var wrappersHeap = false
-        if rcSrc == 0, rcTgt == 0, isPtr(src), isPtr(tgt) {
-            if !isInGameImage(src) && !isInGameImage(tgt) { wrappersHeap = true }
+        if rcSrc == 0, rcTgt == 0, isPtr(src), isPtr(tgt),
+           !isInGameImage(src), !isInGameImage(tgt), src != tgt {
+            let dist = src > tgt ? src - tgt : tgt - src
+            // Wrapper source butuh field sampai +0xd0 dan target sampai +0x78;
+            // dua object valid tidak mungkin hanya 0x20 terpisah.
+            if dist >= 0x80, snapshotFactorsPlausible(&target, src) {
+                wrappersHeap = true
+            }
         }
         let (method, rcMethod) = modRead32(&target, p + 0x628)
         let methodValid = rcMethod == 0 && method >= 1 && method <= 31
@@ -565,23 +583,49 @@ final class CheatController: ObservableObject {
     // Jangan tulis factor player ke +0x408, karena target dipakai sebagai
     // defense/pengurang di ComputeEffectiveAttack; kalau ditimpa sama dengan
     // player, damage bos jadi nol. Cuma sync wrapper source +0x400.
-    private func syncScaledSnapshot(_ target: inout pa_target_t, param: UInt64, scale: Float) -> Bool {
-        guard gBaseAttackFactors.count == attackFactorIndices.count, param != 0 else { return true }
+    private func syncScaledSnapshot(_ target: inout pa_target_t, param: UInt64, scale: Float) -> (Bool, String) {
+        guard gBaseAttackFactors.count == attackFactorIndices.count, param != 0 else { return (true, "skip") }
         let (snap, rcSnap) = modRead64(&target, param + 0x400)
-        guard rcSnap == 0, isPtr(snap) else { return true }
+        guard rcSnap == 0, isPtr(snap), !isInGameImage(snap) else { return (true, "no snapshot") }
+        // Validasi dulu SEBELUM nulis. Object param salah (false positive)
+        // bisa punya pointer wrapper ke heap random; nulis ke situ bikin crash.
+        var curValues: [Float] = []
+        for idx in attackFactorIndices {
+            guard let cur = readSnapAttr(&target, snap, idx),
+                  cur.isFinite, abs(cur) <= 1_000_000_000_000 else {
+                return (false, "snapshotInvalid idx=\(idx) read=\(fmt(readSnapAttr(&target, snap, idx)))")
+            }
+            curValues.append(cur)
+        }
         var ok = true
+        var detail = "sync"
+        let allZero = curValues.allSatisfy { abs($0) <= 0.0001 }
+        for (i, idx) in attackFactorIndices.enumerated() {
+            let base = gBaseAttackFactors[i]
+            let targetVal = min(base * scale, maxDamageValue)
+            let cur = curValues[i]
+            let tol = max(0.01, abs(targetVal) * 0.005)
+            let matchesBase = abs(cur - base) <= max(0.01, abs(base) * 0.01)
+            let matchesScaled = abs(cur - targetVal) <= tol
+            // Kalau isi snapshot bukan base/scaled dan bukan all-zero, JANGAN
+            // tulis sama sekali: kemungkinan besar wrapper-nya object lain.
+            if !matchesBase && !matchesScaled && !allZero {
+                return (false, "snapshotInvalid idx=\(idx) cur=\(fmt(cur)) base=\(fmt(base)) want=\(fmt(targetVal))")
+            }
+        }
         for (i, idx) in attackFactorIndices.enumerated() {
             let targetVal = min(gBaseAttackFactors[i] * scale, maxDamageValue)
-            let (cur, rcCur) = readSnapAttrRC(&target, snap, idx)
+            let cur = curValues[i]
             let tol = max(0.01, abs(targetVal) * 0.005)
-            if rcCur == 0, let cur, abs(cur - targetVal) <= tol { continue }
+            if abs(cur - targetVal) <= tol { continue }
             let rc = writeSnapAttrRC(&target, snap, idx, targetVal)
             let (back, rcBack) = readSnapAttrRC(&target, snap, idx)
             if rc != 0 || rcBack != 0 || back == nil || abs((back ?? 0) - targetVal) > tol {
                 ok = false
+                detail += " writeFail idx=\(idx) rc=\(rc) back=\(fmt(back));"
             }
         }
-        return ok
+        return (ok, detail)
     }
 
     // Diagnostic combat: selalu log saat damage ON, termasuk kalau param/src
@@ -840,14 +884,18 @@ final class CheatController: ObservableObject {
             let scaledAttack = min(gBaseAttack * scale, maxDamageValue)
             if writeAttrRC(&target, attrSet, slotAttack, scaledAttack) != 0 { writeFailed = true }
             let dp = resolveDamageParamInfo(&target, pawn: pawn)
-            let syncOK = syncScaledSnapshot(&target, param: dp.param, scale: scale)
+            let sync = syncScaledSnapshot(&target, param: dp.param, scale: scale)
             var combatDetail = dp.detail
             if dp.param != 0 {
-                combatDetail += syncOK ? " | snapshotSync=OK" : " | snapshotSync=FAIL(non-fatal)"
-            } else if !syncOK {
-                combatDetail += " | snapshotSync=FAIL(non-fatal)"
+                combatDetail += " | snapshotSync=\(sync.0 ? "OK" : "FAIL(non-fatal)") \(sync.1)"
+                if !sync.0 {
+                    // Snapshot tidak valid: buang cache param supaya tick
+                    // berikutnya scan ulang cari param yang benar.
+                    gDamageParam = 0
+                    gAttackComp = 0
+                }
             }
-            // Sync snapshot gagal TIDAK boleh reset lastAttrSet / gDamageParam,
+            // Sync snapshot gagal TIDAK boleh reset lastAttrSet,
             // supaya baseAttack tidak inflate berulang saat wrapper masih transisi.
             logCombatDiagnostics(&target, param: dp.param, pawn: pawn, detail: combatDetail)
         }
