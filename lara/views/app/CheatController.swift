@@ -461,7 +461,9 @@ final class CheatController: ObservableObject {
     // finite, dan tidak berupa sampah raksasa (contoh 3e37 dari object salah).
     private func snapshotFactorsPlausible(_ target: inout pa_target_t, _ wrapper: UInt64) -> Bool {
         guard isPtr(wrapper) else { return false }
-        for idx: UInt64 in 1...5 {
+        // F1..F10 semuanya dipakai formula damage source (basis + percentage).
+        // Kalau F6..F10 berisi sampah raksasa, wrapper itu object salah.
+        for idx: UInt64 in 1...10 {
             guard let v = readSnapAttr(&target, wrapper, idx),
                   v.isFinite, abs(v) <= 1_000_000_000_000 else { return false }
         }
@@ -731,6 +733,12 @@ final class CheatController: ObservableObject {
             }
             curValues.append(cur)
         }
+        for idx: UInt64 in 6...10 {
+            guard let v = readSnapAttr(&target, snap, idx),
+                  v.isFinite, abs(v) <= 1_000_000_000_000 else {
+                return (false, "snapshotInvalid idx=\(idx) read=\(fmt(readSnapAttr(&target, snap, idx)))")
+            }
+        }
         var ok = true
         var detail = "sync"
         let allZero = curValues.allSatisfy { abs($0) <= 0.0001 }
@@ -921,15 +929,14 @@ final class CheatController: ObservableObject {
         }
         var attrSet: UInt64 = 0
         var attrDetail = ""
-        if pawn == lastPawn, lastAttrSet != 0, attrSetUsable(&target, lastAttrSet) {
-            attrSet = lastAttrSet
-        } else {
-            let now = DispatchTime.now().uptimeNanoseconds
-            let allowScan = lastAttrScanNs == 0 || now &- lastAttrScanNs >= 100_000_000
-            let attr = resolveAttrSetInfo(&target, pawn: pawn, allowScan: allowScan)
-            attrSet = attr.0
-            attrDetail = attr.1
-        }
+        // Selalu resolve fresh dari pawn+0xFA0 -> comp+0xD8 tiap tick.
+        // Jangan percaya lastAttrSet cache: saat masuk mode baru (Challenge)
+        // game bisa swap attrSet; nulis ke pointer lama = no effect / crash.
+        let now = DispatchTime.now().uptimeNanoseconds
+        let allowScan = lastAttrScanNs == 0 || now &- lastAttrScanNs >= 100_000_000
+        let attr = resolveAttrSetInfo(&target, pawn: pawn, allowScan: allowScan)
+        attrSet = attr.0
+        attrDetail = attr.1
         guard attrSet != 0 else {
             pendingPawn = 0
             pendingAttrSet = 0
@@ -1090,7 +1097,7 @@ final class CheatController: ObservableObject {
     // menunjuk objek lain yang kebetulan punya 1 float kecil > 0. Wajib punya
     // MaxHealth, Attack, dan StaminaMax yang masuk akal sekaligus.
     private func attrSetUsable(_ target: inout pa_target_t, _ attrSet: UInt64) -> Bool {
-        guard isPtr(attrSet) else { return false }
+        guard isPtr(attrSet), !isInGameImage(attrSet) else { return false }
         // attrSet kadang ketemu sama persis dengan alamat pawn saat scan;
         // itu false positive dari loading, jangan dipakai.
         guard let maxH = readAttr(&target, attrSet, slotMaxHealth),
@@ -1108,7 +1115,9 @@ final class CheatController: ObservableObject {
         var candidates: [(UInt64, String)] = []
         let (comp, rc1) = modRead64(&target, pawn + 0xFA0)
         var detail = "pawn+0xFA0=\(hex(comp)) rc=\(rc1)"
+        var compReady = false
         if rc1 == 0, isPtr(comp) {
+            compReady = true
             let (a, rc2) = modRead64(&target, comp + 0xD8)
             detail += " -> comp+0xD8=\(hex(a)) rc=\(rc2)"
             if rc2 == 0, isPtr(a), a != pawn { candidates.append((a, "comp+0xD8")) }
@@ -1123,6 +1132,17 @@ final class CheatController: ObservableObject {
                 detail += " | PILIH \(label)=\(hex(addr))"
                 return (addr, detail)
             }
+        }
+        // Kalau komponen attribute sudah ada tapi attrSet-nya belum siap,
+        // JANGAN scan pawn: scan bisa menemukan attrSet lama yang sudah
+        // di-replace game saat masuk mode baru. Tunggu retry tick berikutnya.
+        if compReady {
+            if let first = candidates.first {
+                detail += " | kandidat \(first.1)=\(hex(first.0)) belum lolos validasi (tunggu retry)"
+            } else {
+                detail += " | comp ada tapi comp+0xD8 belum siap (tunggu retry)"
+            }
+            return (0, detail)
         }
         // Fallback setelah loading: scan pointer fields di pawn buat cari
         // attrSet baru (langsung atau lewat komponen +0xD8). Throttle 100ms
