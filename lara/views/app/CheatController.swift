@@ -187,6 +187,21 @@ final class CheatController: ObservableObject {
     private var lastApplyError: String = ""
     private var lastCombatDiagKey: String = ""
     private var lastCombatDiagNs: UInt64 = 0
+    // Cache biar tick 16ms tidak hammer kernel R/W (tiap pr_read_buf = map page remote).
+    private var cachedTarget = pa_target_t()
+    private var cachedBase: UInt64 = 0
+    private var cachedTargetAtNs: UInt64 = 0
+    private var cachedTargetValid = false
+    private var cachedPawn: UInt64 = 0
+    private var cachedAttrSet: UInt64 = 0
+    private var cachedResolveAtNs: UInt64 = 0
+    private var cachedResolveValid = false
+    private var attrCacheSet: UInt64 = 0
+    private var attrCacheBuf: [UInt8] = []
+    private var factorCacheSet: UInt64 = 0
+    private var factorCacheBuf: [UInt8] = []
+    private var lastNoParamTryNs: UInt64 = 0
+    private var lastNoParamDetail = ""
 
     private let gameImageName = "MHMobile-IOS-Shipping"
 
@@ -409,6 +424,20 @@ final class CheatController: ObservableObject {
         lastApplyError = ""
         lastCombatDiagKey = ""
         lastCombatDiagNs = 0
+        cachedTarget = pa_target_t()
+        cachedBase = 0
+        cachedTargetAtNs = 0
+        cachedTargetValid = false
+        cachedPawn = 0
+        cachedAttrSet = 0
+        cachedResolveAtNs = 0
+        cachedResolveValid = false
+        attrCacheSet = 0
+        attrCacheBuf = []
+        factorCacheSet = 0
+        factorCacheBuf = []
+        lastNoParamTryNs = 0
+        lastNoParamDetail = ""
     }
 
     private func ensureKeepAlive() {
@@ -444,7 +473,27 @@ final class CheatController: ObservableObject {
 
     // MARK: - Attribute helpers
 
+    private func loadAttrCaches(_ target: inout pa_target_t, attrSet: UInt64) {
+        attrCacheSet = 0
+        factorCacheSet = 0
+        let (abuf, arc) = modReadBulk(&target, attrSet + 0x1ed8, 0xA40)
+        if arc == 0, abuf.count == 0xA40 {
+            attrCacheBuf = abuf
+            attrCacheSet = attrSet
+        }
+        let (fbuf, frc) = modReadBulk(&target, attrSet + factorArrayOffset, 0x550)
+        if frc == 0, fbuf.count == 0x550 {
+            factorCacheBuf = fbuf
+            factorCacheSet = attrSet
+        }
+    }
+
     private func readAttrRC(_ target: inout pa_target_t, _ attrSet: UInt64, _ slot: UInt64) -> (Float?, Int32) {
+        let off = Int(slot * 4)
+        if attrCacheSet == attrSet, off + 4 <= attrCacheBuf.count {
+            let v = readFloatLE(attrCacheBuf, off)
+            return (v.isFinite ? v : nil, 0)
+        }
         let (buf, rc) = modReadBulk(&target, attrSet + 0x1ed8 + slot * 4, 4)
         guard rc == 0, buf.count >= 4 else { return (nil, rc) }
         let v = readFloatLE(buf, 0)
@@ -458,7 +507,18 @@ final class CheatController: ObservableObject {
     @discardableResult
     private func writeAttrRC(_ target: inout pa_target_t, _ attrSet: UInt64, _ slot: UInt64, _ value: Float) -> Int32 {
         var v = value
-        return pr_write_buf(&target, attrSet + 0x1ed8 + slot * 4, &v, 4)
+        let rc = pr_write_buf(&target, attrSet + 0x1ed8 + slot * 4, &v, 4)
+        if rc == 0, attrCacheSet == attrSet {
+            let off = Int(slot * 4)
+            if off + 4 <= attrCacheBuf.count {
+                let bits = value.bitPattern
+                attrCacheBuf[off] = UInt8(bits & 0xff)
+                attrCacheBuf[off + 1] = UInt8((bits >> 8) & 0xff)
+                attrCacheBuf[off + 2] = UInt8((bits >> 16) & 0xff)
+                attrCacheBuf[off + 3] = UInt8((bits >> 24) & 0xff)
+            }
+        }
+        return rc
     }
 
     private func writeAttr(_ target: inout pa_target_t, _ attrSet: UInt64, _ slot: UInt64, _ value: Float) {
@@ -535,6 +595,11 @@ final class CheatController: ObservableObject {
     }
 
     private func readFactorRC(_ target: inout pa_target_t, _ attrSet: UInt64, _ index: UInt64) -> (Float?, Int32) {
+        let off = Int(index * 4)
+        if factorCacheSet == attrSet, off + 4 <= factorCacheBuf.count {
+            let v = readFloatLE(factorCacheBuf, off)
+            return (v.isFinite ? v : nil, 0)
+        }
         let (buf, rc) = modReadBulk(&target, attrSet + factorArrayOffset + index * 4, 4)
         guard rc == 0, buf.count >= 4 else { return (nil, rc) }
         let v = readFloatLE(buf, 0)
@@ -548,7 +613,18 @@ final class CheatController: ObservableObject {
     @discardableResult
     private func writeFactorRC(_ target: inout pa_target_t, _ attrSet: UInt64, _ index: UInt64, _ value: Float) -> Int32 {
         var v = value
-        return pr_write_buf(&target, attrSet + factorArrayOffset + index * 4, &v, 4)
+        let rc = pr_write_buf(&target, attrSet + factorArrayOffset + index * 4, &v, 4)
+        if rc == 0, factorCacheSet == attrSet {
+            let off = Int(index * 4)
+            if off + 4 <= factorCacheBuf.count {
+                let bits = value.bitPattern
+                factorCacheBuf[off] = UInt8(bits & 0xff)
+                factorCacheBuf[off + 1] = UInt8((bits >> 8) & 0xff)
+                factorCacheBuf[off + 2] = UInt8((bits >> 16) & 0xff)
+                factorCacheBuf[off + 3] = UInt8((bits >> 24) & 0xff)
+            }
+        }
+        return rc
     }
 
     private func captureAttackFactorBase(_ target: inout pa_target_t, attrSet: UInt64) -> (Bool, String) {
@@ -1609,6 +1685,11 @@ final class CheatController: ObservableObject {
         if gDamageParam != 0, looksLikeDamageParam(&target, gDamageParam) {
             return (gDamageParam, gAttackComp, "cache attackComp=\(hex(gAttackComp)) param=\(hex(gDamageParam))")
         }
+        let nowNoParam = DispatchTime.now().uptimeNanoseconds
+        if damage2xEnabled, gDamageParam == 0, lastNoParamTryNs != 0,
+           nowNoParam &- lastNoParamTryNs < 500_000_000 {
+            return (0, 0, lastNoParamDetail.isEmpty ? "param=0 (cache)" : lastNoParamDetail)
+        }
         gDamageParam = 0
         var detail = ""
         // Fast path: offset pawn yang dulu berhasil nemu param asli. Param
@@ -1688,6 +1769,8 @@ final class CheatController: ObservableObject {
                 detail += " | scan throttle"
             }
         }
+        lastNoParamTryNs = DispatchTime.now().uptimeNanoseconds
+        lastNoParamDetail = detail
         return (0, 0, detail)
     }
 
@@ -1882,73 +1965,91 @@ final class CheatController: ObservableObject {
         // Selalu park carrier di akhir tick: fake mbuf dilepas dari socket queue
         // sehingga SIGKILL/force-quit saat idle tidak memicu panic sbflush.
         // kread64/kwrite64 akan unpark otomatis saat tick berikutnya.
-        defer { ds_park_carrier() }
+        defer {
+            ds_park_carrier()
+            attrCacheSet = 0
+            factorCacheSet = 0
+        }
         pauseLock.lock()
         let paused = pausedForBackground
         let resetting = targetResetInProgress
         pauseLock.unlock()
         if paused || resetting { return }
-        guard let attached = attachGame() else { return }
+        guard let attached = attachGameCached() else { return }
         var target = attached.0
         let base = attached.1
         var pawn: UInt64 = 0
-        var resolveErr = "unknown"
-        // UGameInstance persisten lintas loading map. Pakai cache GI dulu supaya
-        // tidak tergantung GWorld yang bisa invalid saat transisi map.
-        if lastGameInstance != 0 {
-            let viaGI = modResolvePawnFromGI(&target, base: base, gi: lastGameInstance)
-            if let p = viaGI.pawn {
-                pawn = p
-                lastController = viaGI.controller
-            } else {
-                resolveErr = "viaGI: \(viaGI.error ?? "unknown")"
+        var attrSet: UInt64 = 0
+        var attrDetail = ""
+        let now = DispatchTime.now().uptimeNanoseconds
+        // Resolve pawn/attrSet tiap 150ms, bukan tiap tick 16ms. Pointer
+        // tetap sama selama gameplay; transisi map tetap terdeteksi cepat.
+        if cachedResolveValid, now &- cachedResolveAtNs < 150_000_000 {
+            pawn = cachedPawn
+            attrSet = cachedAttrSet
+        } else {
+            var resolveErr = "unknown"
+            // UGameInstance persisten lintas loading map. Pakai cache GI dulu supaya
+            // tidak tergantung GWorld yang bisa invalid saat transisi map.
+            if lastGameInstance != 0 {
+                let viaGI = modResolvePawnFromGI(&target, base: base, gi: lastGameInstance)
+                if let p = viaGI.pawn {
+                    pawn = p
+                    lastController = viaGI.controller
+                } else {
+                    resolveErr = "viaGI: \(viaGI.error ?? "unknown")"
+                }
             }
-        }
-        if pawn == 0 {
-            let resolved = modResolvePawn(&target, base: base)
-            if let p = resolved.pawn {
-                pawn = p
-                lastController = resolved.controller
-                if resolved.gameInstance != 0 { lastGameInstance = resolved.gameInstance }
-            } else {
-                resolveErr += " | GWorld: \(resolved.error ?? "unknown")"
-                if lastController != 0 {
-                    // Fallback kalau GWorld + GI lagi transisi: coba controller terakhir.
-                    for off: UInt64 in [0x3E8, 0x3F0] {
-                        let (cand, rc) = modRead64(&target, lastController + off)
-                        if rc == 0, isPtr(cand) {
-                            let (back, rcBack) = modRead64(&target, cand + 0x3D8)
-                            let (vt, rcVt) = modRead64(&target, cand)
-                            if (rcBack == 0 && back == lastController) || (rcVt == 0 && vt == base + 0xC596130) {
-                                pawn = cand
-                                break
+            if pawn == 0 {
+                let resolved = modResolvePawn(&target, base: base)
+                if let p = resolved.pawn {
+                    pawn = p
+                    lastController = resolved.controller
+                    if resolved.gameInstance != 0 { lastGameInstance = resolved.gameInstance }
+                } else {
+                    resolveErr += " | GWorld: \(resolved.error ?? "unknown")"
+                    if lastController != 0 {
+                        // Fallback kalau GWorld + GI lagi transisi: coba controller terakhir.
+                        for off: UInt64 in [0x3E8, 0x3F0] {
+                            let (cand, rc) = modRead64(&target, lastController + off)
+                            if rc == 0, isPtr(cand) {
+                                let (back, rcBack) = modRead64(&target, cand + 0x3D8)
+                                let (vt, rcVt) = modRead64(&target, cand)
+                                if (rcBack == 0 && back == lastController) || (rcVt == 0 && vt == base + 0xC596130) {
+                                    pawn = cand
+                                    break
+                                }
                             }
                         }
                     }
-                }
-                guard pawn != 0 else {
-                    logApplyErrorOnce("pawn belum ketemu saat reapply: \(resolveErr)")
-                    return
+                    guard pawn != 0 else {
+                        cachedResolveValid = false
+                        logApplyErrorOnce("pawn belum ketemu saat reapply: \(resolveErr)")
+                        return
+                    }
                 }
             }
+            // Timer hanya boleh lewat chain resmi pawn+0xFA0 -> comp+0xD8.
+            let attr = resolveAttrSetInfo(&target, pawn: pawn, allowScan: false)
+            attrSet = attr.0
+            attrDetail = attr.1
+            guard attrSet != 0 else {
+                cachedResolveValid = false
+                pendingPawn = 0
+                pendingAttrSet = 0
+                pendingSinceNs = 0
+                logApplyErrorOnce("attrSet belum ketemu saat reapply pawn=\(hex(pawn)): \(attrDetail)")
+                return
+            }
+            cachedPawn = pawn
+            cachedAttrSet = attrSet
+            cachedResolveAtNs = now
+            cachedResolveValid = true
         }
-        var attrSet: UInt64 = 0
-        var attrDetail = ""
-        // Selalu resolve fresh dari pawn+0xFA0 -> comp+0xD8 tiap tick.
-        // Jangan percaya lastAttrSet cache: saat masuk mode baru (Challenge)
-        // game bisa swap attrSet; nulis ke pointer lama = no effect / crash.
-        let now = DispatchTime.now().uptimeNanoseconds
-        // Timer hanya boleh lewat chain resmi pawn+0xFA0 -> comp+0xD8.
-        // Scan fallback pawn bisa nemu object lain saat transisi; lebih aman
-        // tunggu retry tick berikutnya daripada nulis ke kandidat salah.
-        let attr = resolveAttrSetInfo(&target, pawn: pawn, allowScan: false)
-        attrSet = attr.0
-        attrDetail = attr.1
-        guard attrSet != 0 else {
-            pendingPawn = 0
-            pendingAttrSet = 0
-            pendingSinceNs = 0
-            logApplyErrorOnce("attrSet belum ketemu saat reapply pawn=\(hex(pawn)): \(attrDetail)")
+        loadAttrCaches(&target, attrSet: attrSet)
+        if attrCacheSet != attrSet || factorCacheSet != attrSet {
+            cachedResolveValid = false
+            logApplyErrorOnce("cache attrSet gagal dibaca; re-resolve")
             return
         }
         lastApplyError = ""
@@ -2141,12 +2242,22 @@ final class CheatController: ObservableObject {
         // ModMenuView & laramgr sudah menambahkan prefix "[Cheat] "; buang
         // prefix ganda dari caller supaya log tidak jadi "[Cheat] [Cheat]".
         let clean = text.hasPrefix("[Cheat] ") ? String(text.dropFirst(8)) : text
+        // Log diringkas: header + baris RESULT saja (atau 1 baris terakhir
+        // kalau bukan log step-by-step), supaya tulisan tidak menumpuk.
+        let lines = clean.split(separator: "\n").map { String($0) }.filter { !$0.isEmpty }
+        var picked: [String] = []
+        if let first = lines.first, first.hasPrefix("[") { picked.append(first) }
+        for line in lines where line.hasPrefix("RESULT:") {
+            if !picked.contains(line) { picked.append(line) }
+        }
+        if picked.isEmpty { picked = [lines.last ?? clean] }
+        let compact = picked.joined(separator: " | ")
         DispatchQueue.main.async { [weak self] in
             self?.status = clean
             self?.logTick += 1
-            NotificationCenter.default.post(name: .cheatLog, object: clean)
+            NotificationCenter.default.post(name: .cheatLog, object: compact)
         }
-        laramgr.shared.logmsg("[Cheat] \(clean.replacingOccurrences(of: "\n", with: " | "))")
+        laramgr.shared.logmsg("[Cheat] \(compact)")
     }
 
     private func hex(_ value: UInt64) -> String {
@@ -2308,6 +2419,24 @@ final class CheatController: ObservableObject {
     }
 
     // MARK: - Attach
+
+    // Tick 16ms tidak perlu pa_attach_by_pid + find_image_base tiap tick.
+    // Cache target 1 detik; kalau proses berubah/reset, cache dibuang.
+    private func attachGameCached() -> (pa_target_t, UInt64)? {
+        let now = DispatchTime.now().uptimeNanoseconds
+        if cachedTargetValid, now &- cachedTargetAtNs < 1_000_000_000 {
+            return (cachedTarget, cachedBase)
+        }
+        guard let (t, b) = attachGame() else {
+            cachedTargetValid = false
+            return nil
+        }
+        cachedTarget = t
+        cachedBase = b
+        cachedTargetAtNs = now
+        cachedTargetValid = true
+        return (t, b)
+    }
 
     private func attachGame() -> (pa_target_t, UInt64)? {
         var target = pa_target_t()

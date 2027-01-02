@@ -31,7 +31,13 @@ class Logger: ObservableObject {
     private var ogstderr: Int32 = -1
     private var logfileurl: URL?
     private var logfilehandle: FileHandle?
+    private var logfileBytes: UInt64 = 0
+    private let fileLock = NSLock()
     private let nobullshitkey = "loggernobullshit"
+    private var autoClearEnabled: Bool {
+        if UserDefaults.standard.object(forKey: "autoClearLog") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "autoClearLog")
+    }
     private let ignoredlogsubstrings = [
         "Faulty glyph",
         "outline detected - replacing with a space/null glyph",
@@ -130,6 +136,12 @@ class Logger: ObservableObject {
             }
 
             self.lastwasdivider = false
+            if self.autoClearEnabled {
+                let total = self.logs.reduce(0) { $0 + $1.count }
+                if self.logs.count > 60 || total > 10000 {
+                    self.logs = Array(self.logs.suffix(15))
+                }
+            }
         }
 
         appendtofile([message])
@@ -184,11 +196,14 @@ class Logger: ObservableObject {
             self.lastmessage = nil
             self.repeatCount = 0
         }
+        fileLock.lock()
         if let url = logfileurl {
             try? logfilehandle?.close()
             try? "".write(to: url, atomically: true, encoding: .utf8)
             logfilehandle = try? FileHandle(forWritingTo: url)
+            logfileBytes = 0
         }
+        fileLock.unlock()
     }
 
     func capture() {
@@ -317,7 +332,7 @@ class Logger: ObservableObject {
         
         if let data = (separator + "\n").data(using: .utf8) {
             try? logfilehandle?.write(contentsOf: data)
-            try? logfilehandle?.synchronize()
+            logfileBytes = UInt64(data.count)
         }
     }
 
@@ -334,13 +349,19 @@ class Logger: ObservableObject {
     }
 
     private func appendtofile(_ lines: [String]) {
-        guard let handle = logfilehandle else { return }
         let filtered = lines.filter { !shouldignore($0) }
         guard !filtered.isEmpty else { return }
         let text = filtered.joined(separator: "\n") + "\n"
-        if let data = text.data(using: .utf8) {
-            try? handle.write(contentsOf: data)
-            try? handle.synchronize()
+        guard let data = text.data(using: .utf8) else { return }
+        fileLock.lock()
+        defer { fileLock.unlock() }
+        guard let handle = logfilehandle else { return }
+        if autoClearEnabled, logfileBytes > 96 * 1024 {
+            try? handle.truncate(atOffset: 0)
+            try? handle.seekToEnd()
+            logfileBytes = 0
         }
+        try? handle.write(contentsOf: data)
+        logfileBytes += UInt64(data.count)
     }
 }

@@ -56,6 +56,7 @@ struct ModMenuView: View {
     @ObservedObject private var store = ModMenuStore.shared
     @ObservedObject private var cheat = CheatController.shared
     @State private var isBusy = false
+    @AppStorage("autoClearLog") private var autoClearLog = true
     @State private var showAdd = false
     @State private var name = ""
     @State private var module = "main"
@@ -112,7 +113,7 @@ struct ModMenuView: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Invincible (Pawn+0x260 = 1)")
-                        Text("Pawn+260=1, Invincible[215]/IsInvincible[533]=1, Health[241]/RedHealth[242]/CurHealth[472]=MaxHealth[3] (tampilan tetap 100) tiap 50ms, tidak mati.")
+                        Text("Pawn+260=1, Invincible[215]/IsInvincible[533]=1, Health[241]/RedHealth[242]/CurHealth[472]=MaxHealth[3] (tampilan tetap 100) tiap 16ms, tidak mati.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -129,7 +130,7 @@ struct ModMenuView: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Stamina Tak Habis")
-                        Text("Stamina[322] dan CurStamina[477] selalu diisi max-nya (StaminaMax[240]/MaxStamina[541]) tiap 50ms; tampilan tetap normal (100/100), max tidak diubah.")
+                        Text("Stamina[322] dan CurStamina[477] selalu diisi max-nya (StaminaMax[240]/MaxStamina[541]) tiap 16ms; tampilan tetap normal (100/100), max tidak diubah.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -146,7 +147,7 @@ struct ModMenuView: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Energy Tak Terbatas")
-                        Text("Current energy (CommonCombat/Ultimate/weapon/CombineSkill/BowExtraEnergy) disamakan ke max-nya tiap 50ms, bukan stamina.")
+                        Text("Current energy (CommonCombat/Ultimate/weapon/CombineSkill/BowExtraEnergy) disamakan ke max-nya tiap 16ms, bukan stamina.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -163,7 +164,7 @@ struct ModMenuView: View {
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Damage x\(cheat.damageMultiplier)")
-                        Text("Factor combat F1–F5 + Attack[1] dikali \(cheat.damageMultiplier) tiap 50ms, effective attack cap ≤ 1.000.000.000 biar final damage ≤ 2.000.000.000; element damage (5 elemen) ikut naik maks 100x di attrSet utama (tanpa scan attrSet kedua).")
+                        Text("Factor combat F1–F5 + Attack[1] dikali \(cheat.damageMultiplier) tiap 16ms, effective attack cap ≤ 1.000.000.000 biar final damage ≤ 2.000.000.000; element damage (5 elemen) ikut naik maks 100x di attrSet utama (tanpa scan attrSet kedua).")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -224,6 +225,15 @@ struct ModMenuView: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(isBusy)
+
+                Toggle(isOn: $autoClearLog) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Auto Clear Log")
+                        Text("Log dibersihkan otomatis kalau sudah terlalu panjang (hemat memori/CPU).")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
 
                 Button {
                     showAdd.toggle()
@@ -581,7 +591,7 @@ struct ModMenuView: View {
 
             func hx(_ v: UInt64) -> String { "0x" + String(v, radix: 16) }
             var lines: [String] = []
-            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=103")
+            lines.append("dbg base=\(hx(base)) size=\(hx(size)) codever=104")
 
             let gworldAddr = base + 0xCE4F450
             let (gworldRaw, rcGW) = modRead64(&target, gworldAddr)
@@ -1068,11 +1078,18 @@ struct ModMenuView: View {
         }
     }
 
-    private func appendLog(_ s: String) {
+    private static let logTimeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
-        let ts = formatter.string(from: Date())
+        return formatter
+    }()
+
+    private func appendLog(_ s: String) {
+        let ts = Self.logTimeFormatter.string(from: Date())
         log += "[\(ts)] \(s)\n"
+        if log.count > 12000 {
+            log = String(log.suffix(6000))
+        }
     }
 
     private func originalKey(pid: Int32, patch: ModPatch) -> String {

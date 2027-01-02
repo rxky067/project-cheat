@@ -20,7 +20,6 @@ struct ContentView: View {
     @State private var fetchingProfile: Bool = false
     
     init() {
-        globallogger.capture()
     }
     
     var body: some View {

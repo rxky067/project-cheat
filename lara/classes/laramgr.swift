@@ -244,6 +244,11 @@ final class laramgr: ObservableObject {
     func logmsg(_ message: String) {
         DispatchQueue.main.async {
             self.log += message + "\n"
+            let autoClear = UserDefaults.standard.object(forKey: "autoClearLog") == nil
+                ? true : UserDefaults.standard.bool(forKey: "autoClearLog")
+            if autoClear && self.log.count > 12000 {
+                self.log = String(self.log.suffix(6000))
+            }
             globallogger.log(message)
         }
     }

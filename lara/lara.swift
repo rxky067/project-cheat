@@ -41,9 +41,9 @@ struct lara: App {
             toggleka()
         }
         
-        if !CommandLine.arguments.contains("-lifetest") && !CommandLine.arguments.contains("-sysinit") && !CommandLine.arguments.contains("-sigtermtest") {
-            globallogger.capture()
-        }
+        // stdout/stderr capture dimatikan: Pipe readabilityHandler + filter
+        // tiap baris terlalu berat saat game jalan. Log cheat tetap lewat
+        // laramgr.logmsg / globallogger.log langsung.
     }
     
     var body: some Scene {
