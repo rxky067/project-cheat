@@ -90,7 +90,7 @@ struct RuntimePatcherView: View {
                     }
                 }
 
-                if patchedAnogs || skipAnogsTest {
+                if attached {
                     ModMenuView(pid: targetPid, expectedProc: attachedProc, log: $log) {
                         self.attached = false
                         self.targetPid = 0

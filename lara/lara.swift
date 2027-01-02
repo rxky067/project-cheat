@@ -48,60 +48,9 @@ struct lara: App {
     
     var body: some Scene {
         WindowGroup {
-            TabView(selection: $selectedtab) {
-                ContentView()
-                    .tabItem {
-                        Image(systemName: "wrench.and.screwdriver.fill")
-                    }
-                    .tag(taboptions.applying)
-                
-                // this has gotta fucking go
-                TweaksView(mgr: mgr)
-                    .tabItem {
-                        Image(systemName: "ant.fill")
-                    }
-                    .tag(taboptions.tweaks)
-                
-                
-                // i'm gonna strangle you root (the weight of your actions will crush you)
-                if showfmintabs {
-                    SantanderView(startPath: "/")
-                        .tabItem {
-                            Image(systemName: "folder.fill")
-                        }
-                        .tag(taboptions.files)
-                }
-                
-                // this too
-                if logsdisplaymode == .tabs {
-                    LogsView(logger: globallogger)
-                        .tabItem {
-                            Image(systemName: "terminal")
-                        }
-                        .tag(taboptions.logs)
-                }
-            }
-            .environmentObject(mgr)
-            .overlay {
-                if mgr.showrespring {
-                    respringview()
-                        .brightness(-1.0)
-                        .ignoresSafeArea()
-                }
-            }
-            .sheet(isPresented: Binding(
-                get: { logsdisplaymode == .toolbar && mgr.showLogs },
-                set: { mgr.showLogs = $0 }
-            )) {
-                LogsView(logger: globallogger)
-            }
-            .sheet(isPresented: $iconthememgr.showFixupSheet) {
-                IconThemeFixupView()
-            }
-            .onOpenURL { url in
-                _ = CyanideHomeURLHandler.handle(url)
-            }
-            .onAppear {
+            ContentView()
+                .environmentObject(mgr)
+                .onAppear {
                 let isAutorun = CommandLine.arguments.contains("-autorun") || CommandLine.arguments.contains("-primtest") || CommandLine.arguments.contains("-rcprobe") || CommandLine.arguments.contains("-rctest") || CommandLine.arguments.contains("-rcdump2") || CommandLine.arguments.contains("-rcdump3") || CommandLine.arguments.contains("-lifetest") || CommandLine.arguments.contains("-sysinit") || CommandLine.arguments.contains("-sigtermtest") || CommandLine.arguments.contains("-doubleinit")
                 gAutorunMode = isAutorun
                 if isAutorun {
@@ -569,13 +518,10 @@ struct lara: App {
             print("[lifecycle] scene background")
             fflush(stdout)
             handlebg("background")
-            if !CommandLine.arguments.contains("-lifetest") && !CommandLine.arguments.contains("-sysinit") && !CommandLine.arguments.contains("-sigtermtest") { globallogger.stopcapture() }
 
         case .active:
             print("[lifecycle] scene active")
             fflush(stdout)
-            if !CommandLine.arguments.contains("-lifetest") && !CommandLine.arguments.contains("-sysinit") && !CommandLine.arguments.contains("-sigtermtest") { globallogger.capture() }
-            iconthememgr.startPendingFixupIfPossible()
             mgr.handleSceneBecameActive()
 
         @unknown default:
