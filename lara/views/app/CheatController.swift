@@ -40,8 +40,16 @@ final class CheatController: ObservableObject {
     private let slotAttackAddition: UInt64 = 442
     private let slotAttackMultiplier: UInt64 = 443
     private let slotIsInvincible: UInt64 = 533
+    private let slotHealthRegen: UInt64 = 212
+    private let slotRedHealthRestore: UInt64 = 214
+    private let slotStaminaRegen: UInt64 = 236
+    private let slotStaminaConsumption: UInt64 = 239
+    private let slotStaminaForReplication: UInt64 = 324
+    private let slotCurFlyStamina: UInt64 = 471
+    private let slotMaxFlyStamina: UInt64 = 536
+    private let energyRechargeSlots: [UInt64] = [243, 244, 648, 382]
     // Pasangan current/max energy di attrSet utama. Toggle Energy akan
-    // menyamakan current ke max tiap 50ms tanpa mengubah max-nya.
+    // menyamakan current ke max tiap 16ms tanpa mengubah max-nya.
     // Nama slot dari enum EArashiAttribute (index = urutan enum):
     // BowExtraEnergy[373]/MaxBowExtraEnergy[374] dipakai bow,
     // BowEnergy[265] tetap diisi MaxBowExtraEnergy[374] sebagai fallback.
@@ -74,6 +82,17 @@ final class CheatController: ObservableObject {
     private let elementPctSlots: Set<UInt64> = [421, 422, 423, 424, 425]
     private let elementSpecSlots: Set<UInt64> = [111, 127, 144, 162, 180]
     private let elementResultPctSlots: Set<UInt64> = [112, 128, 145, 165, 181]
+    // Faktor shared tambahan di factor array attrSet+0x3F0:
+    // F40 PhysicalDamagePercentage, F43 DamagePercentage;
+    // elemen: [base, %, bonus, spec, result%].
+    private let physicalExtraFactorIndices: [UInt64] = [40, 43]
+    private let elementFactorGroups: [(name: String, slots: [UInt64])] = [
+        ("Water", [147, 148, 149, 152, 153]),
+        ("Fire", [167, 168, 169, 172, 173]),
+        ("Ice", [188, 189, 190, 193, 194]),
+        ("Thunder", [210, 211, 212, 215, 216]),
+        ("Dragon", [232, 233, 234, 237, 238])
+    ]
     private var allExtraDamageAttrSlots: [UInt64] {
         extraDamageAttrSlots + elementDamageGroups.flatMap { $0.slots }
     }
@@ -124,7 +143,17 @@ final class CheatController: ObservableObject {
     private var gBaseAttackFactorAttrSet: UInt64 = 0
     private var gBaseDamageExtraAttrs: [UInt64: Float] = [:]
     private var gBaseDamageExtraAttrSet: UInt64 = 0
+    private var gBaseExtraFactors: [UInt64: Float] = [:]
+    private var gBaseExtraFactorAttrSet: UInt64 = 0
     private var gDamageExtraApplied = false
+    private var healthRegenOriginal: Float?
+    private var redHealthRestoreOriginal: Float?
+    private var healthOrigAttrSet: UInt64 = 0
+    private var staminaConsumptionOriginal: Float?
+    private var staminaRegenOriginal: Float?
+    private var staminaOrigAttrSet: UInt64 = 0
+    private var energyRechargeOriginals: [UInt64: Float] = [:]
+    private var energyOrigAttrSet: UInt64 = 0
     private var gExtraFactorBudget: Float = 1
     private var gDamageAttrScanAttrSet: UInt64 = 0
     private var gDamageAttrScanNs: UInt64 = 0
@@ -178,7 +207,7 @@ final class CheatController: ObservableObject {
     }
 
     // Kalau ada cheat ON, jangan suspend socket carrier / pause timer saat lara
-    // background. Audio keepalive bikin app tetap jalan, jadi timer 50ms bisa
+    // background. Audio keepalive bikin app tetap jalan, jadi timer 16ms bisa
     // reacquire pawn/attrSet baru saat loading tanpa harus balik ke lara.
     var keepCarrierAliveInBackground: Bool {
         hasActiveCheat
@@ -343,7 +372,17 @@ final class CheatController: ObservableObject {
         gBaseAttackFactorAttrSet = 0
         gBaseDamageExtraAttrs = [:]
         gBaseDamageExtraAttrSet = 0
+        gBaseExtraFactors = [:]
+        gBaseExtraFactorAttrSet = 0
         gDamageExtraApplied = false
+        healthRegenOriginal = nil
+        redHealthRestoreOriginal = nil
+        healthOrigAttrSet = 0
+        staminaConsumptionOriginal = nil
+        staminaRegenOriginal = nil
+        staminaOrigAttrSet = 0
+        energyRechargeOriginals = [:]
+        energyOrigAttrSet = 0
         gExtraFactorBudget = 1
         gDamageAttrScanAttrSet = 0
         gDamageAttrScanNs = 0
@@ -385,7 +424,7 @@ final class CheatController: ObservableObject {
         if hasActiveCheat {
             if timer == nil {
                 let t = DispatchSource.makeTimerSource(queue: queue)
-                t.schedule(deadline: .now(), repeating: .milliseconds(50))
+                t.schedule(deadline: .now(), repeating: .milliseconds(16))
                 t.setEventHandler { [weak self] in
                     self?.applyActiveCheats()
                 }
@@ -426,7 +465,7 @@ final class CheatController: ObservableObject {
         _ = writeAttrRC(&target, attrSet, slot, value)
     }
 
-    // Timer 50ms tidak perlu hammer write kalau nilainya sudah benar.
+    // Timer 16ms tidak perlu hammer write kalau nilainya sudah benar.
     // Selain hemat, ini mengecilkan jendela korupsi kalau objek transisi
     // sedang dibongkar game saat loading/pindah mode.
     private func writeAttrIfNeeded(_ target: inout pa_target_t, _ attrSet: UInt64, _ slot: UInt64, _ value: Float) -> Int32 {
@@ -440,11 +479,35 @@ final class CheatController: ObservableObject {
     // Untuk Health/Stamina/Energy yang di-pin: toleransi ketat supaya bar
     // tidak sempat turun 0.5% (di MaxHealth 100 itu bisa terlihat 99.5).
     private func writePinnedAttr(_ target: inout pa_target_t, _ attrSet: UInt64, _ slot: UInt64, _ value: Float) -> Int32 {
-        if let cur = readAttr(&target, attrSet, slot) {
-            let tol = max(0.0001, abs(value) * 0.0001)
-            if abs(cur - value) <= tol { return 0 }
-        }
+        // Toleransi nol: setiap perubahan sekecil apa pun langsung ditimpa
+        // supaya bar HP/stamina/energy tidak sempat turun walau 1 frame.
+        if let cur = readAttr(&target, attrSet, slot), cur == value { return 0 }
         return writeAttrRC(&target, attrSet, slot, value)
+    }
+
+    private func ensureHealthOriginals(_ target: inout pa_target_t, attrSet: UInt64) {
+        guard healthOrigAttrSet != attrSet else { return }
+        healthOrigAttrSet = attrSet
+        healthRegenOriginal = readAttr(&target, attrSet, slotHealthRegen)
+        redHealthRestoreOriginal = readAttr(&target, attrSet, slotRedHealthRestore)
+    }
+
+    private func ensureStaminaOriginals(_ target: inout pa_target_t, attrSet: UInt64) {
+        guard staminaOrigAttrSet != attrSet else { return }
+        staminaOrigAttrSet = attrSet
+        staminaConsumptionOriginal = readAttr(&target, attrSet, slotStaminaConsumption)
+        staminaRegenOriginal = readAttr(&target, attrSet, slotStaminaRegen)
+    }
+
+    private func ensureEnergyOriginals(_ target: inout pa_target_t, attrSet: UInt64) {
+        guard energyOrigAttrSet != attrSet else { return }
+        energyOrigAttrSet = attrSet
+        energyRechargeOriginals = [:]
+        for slot in energyRechargeSlots {
+            if let v = readAttr(&target, attrSet, slot), v.isFinite {
+                energyRechargeOriginals[slot] = v
+            }
+        }
     }
 
     // Combat snapshot: pawn+0x5F8 -> damage parameter, +0x400 -> ArashiCombatAttributeSnapshotWrapper.
@@ -547,7 +610,12 @@ final class CheatController: ObservableObject {
     }
 
     private func currentAttackCap(extraFactor: Float? = nil) -> Float {
-        if freeHuntOnlyMode { return maxDamageValue }
+        if freeHuntOnlyMode {
+            // Sisakan budget untuk physical extra factor (maks 10x) supaya
+            // effective attack * bonus tetap di bawah batas aman.
+            let phys = max(1, min(Float(max(1, gDamageMultiplier)), 10))
+            return maxDamageValue / phys
+        }
         let ef = max(1, extraFactor ?? gExtraFactorBudget)
         // Primary + semua secondary attrSet dibagi rata supaya total budget <= maxDamageValue.
         let targets = Float(max(1, 1 + gSecondaryAttrBases.count))
@@ -668,9 +736,12 @@ final class CheatController: ObservableObject {
         let ef = max(1, extraFactor)
         let isElementSlot = elementBaseSlots.contains(slot) || elementPctSlots.contains(slot)
             || elementSpecSlots.contains(slot) || elementResultPctSlots.contains(slot)
-        let statScale: Float = (freeHuntOnlyMode && isElementSlot)
-            ? max(1, ef)
-            : max(1, powf(ef, 0.25))
+        let statScale: Float
+        if freeHuntOnlyMode {
+            statScale = isElementSlot ? max(1, ef) : max(1, min(ef, 10))
+        } else {
+            statScale = max(1, powf(ef, 0.25))
+        }
         if slot == slotPhysDamagePct || slot == slotDamagePct || elementPctSlots.contains(slot) || elementResultPctSlots.contains(slot) {
             // Persentase: naikkan dari (100 + base%) dikali statScale.
             let curMult = max(0, 100 + base)
@@ -707,18 +778,17 @@ final class CheatController: ObservableObject {
     private func captureExtraAttrsAt(_ target: inout pa_target_t, attrSet: UInt64) -> (Bool, String, [UInt64: Float]) {
         var base: [UInt64: Float] = [:]
         var detail = ""
-        // Free Hunt mode hanya element di attrSet utama; slot physical extra
-        // (13/16/442/443) tidak disentuh supaya stabil.
-        if !freeHuntOnlyMode {
-            for slot in extraDamageAttrSlots {
-                let (v, rc) = readAttrRC(&target, attrSet, slot)
-                guard rc == 0, let v, v.isFinite, abs(v) <= maxDamageValue else {
-                    detail += "A\(slot)=invalid skip rc=\(rc) val=\(fmt(v)); "
-                    continue
-                }
-                base[slot] = v
-                detail += "A\(slot)=\(fmt(v)) "
+        // Slot physical extra (13/16/442/443) sekarang ikut di-scale di
+        // attrSet utama saja (tanpa scan attrSet kedua) supaya bow/weapon
+        // yang bergantung ke Damage% / AttackMult ikut kuat.
+        for slot in extraDamageAttrSlots {
+            let (v, rc) = readAttrRC(&target, attrSet, slot)
+            guard rc == 0, let v, v.isFinite, abs(v) <= maxDamageValue else {
+                detail += "A\(slot)=invalid skip rc=\(rc) val=\(fmt(v)); "
+                continue
             }
+            base[slot] = v
+            detail += "A\(slot)=\(fmt(v)) "
         }
         for group in elementDamageGroups {
             var vals: [(UInt64, Float)] = []
@@ -819,6 +889,98 @@ final class CheatController: ObservableObject {
             let good = rc == 0 && back != nil && back!.isFinite && abs((back ?? 0) - base) <= tol
             if !good { ok = false }
             detail += "\(damageAttrLabel(slot))->\(fmt(base)) rc=\(rc) back=\(fmt(back)); "
+        }
+        return (ok, detail)
+    }
+
+    private func captureExtraFactorBase(_ target: inout pa_target_t, attrSet: UInt64) -> (Bool, String) {
+        var base: [UInt64: Float] = [:]
+        var detail = ""
+        for idx in physicalExtraFactorIndices {
+            if let v = readFactor(&target, attrSet, idx), v.isFinite, abs(v) <= maxDamageValue {
+                base[idx] = v
+                detail += "F\(idx)=\(fmt(v)) "
+            } else {
+                detail += "F\(idx)=invalid; "
+            }
+        }
+        for group in elementFactorGroups {
+            var vals: [(UInt64, Float)] = []
+            var valid = true
+            for idx in group.slots {
+                guard let v = readFactor(&target, attrSet, idx), v.isFinite, abs(v) <= maxDamageValue else {
+                    valid = false
+                    break
+                }
+                vals.append((idx, v))
+            }
+            guard valid else { continue }
+            let active = vals.contains { abs($0.1) > 0.0001 }
+            if !active { continue }
+            for (idx, v) in vals {
+                base[idx] = v
+                detail += "E\(group.name)F\(idx)=\(fmt(v)) "
+            }
+        }
+        gBaseExtraFactors = base
+        gBaseExtraFactorAttrSet = attrSet
+        return (true, detail)
+    }
+
+    private func writeScaledExtraFactors(_ target: inout pa_target_t, attrSet: UInt64, extraFactor: Float) -> (Bool, String) {
+        guard gBaseExtraFactorAttrSet == attrSet, !gBaseExtraFactors.isEmpty else {
+            return (false, "base extra factor tidak ada / attrSet berubah")
+        }
+        let ef = max(1, extraFactor)
+        let physScale = max(1, min(ef, 10))
+        let elemScale = max(1, ef)
+        var ok = true
+        var detail = ""
+        for idx in physicalExtraFactorIndices {
+            guard let base = gBaseExtraFactors[idx] else { continue }
+            let targetVal = min(base * physScale, 1_000_000)
+            let tol = max(0.01, abs(targetVal) * 0.005)
+            if let cur = readFactor(&target, attrSet, idx), abs(cur - targetVal) <= tol {
+                detail += "F\(idx) sudah \(fmt(cur)); "
+                continue
+            }
+            let rc = writeFactorRC(&target, attrSet, idx, targetVal)
+            let back = readFactor(&target, attrSet, idx)
+            if !(rc == 0 && back != nil && abs((back ?? 0) - targetVal) <= tol) { ok = false }
+            detail += "F\(idx) \(fmt(base))->\(fmt(targetVal)) rc=\(rc) back=\(fmt(back)); "
+        }
+        for group in elementFactorGroups {
+            for idx in group.slots {
+                guard let base = gBaseExtraFactors[idx] else { continue }
+                let targetVal = min(base * elemScale, 100_000_000)
+                let tol = max(0.01, abs(targetVal) * 0.005)
+                if let cur = readFactor(&target, attrSet, idx), abs(cur - targetVal) <= tol { continue }
+                let rc = writeFactorRC(&target, attrSet, idx, targetVal)
+                let back = readFactor(&target, attrSet, idx)
+                if !(rc == 0 && back != nil && abs((back ?? 0) - targetVal) <= tol) { ok = false }
+                detail += "E\(group.name)F\(idx) \(fmt(base))->\(fmt(targetVal)); "
+            }
+        }
+        return (ok, detail)
+    }
+
+    private func restoreExtraFactors(_ target: inout pa_target_t, attrSet: UInt64) -> (Bool, String) {
+        guard gBaseExtraFactorAttrSet == attrSet, !gBaseExtraFactors.isEmpty else {
+            return (false, "base extra factor tidak ada / attrSet berubah")
+        }
+        var ok = true
+        var detail = ""
+        for idx in physicalExtraFactorIndices + elementFactorGroups.flatMap({ $0.slots }) {
+            guard let base = gBaseExtraFactors[idx] else { continue }
+            let tol = max(0.01, abs(base) * 0.005)
+            if let cur = readFactor(&target, attrSet, idx), abs(cur - base) <= tol {
+                detail += "F\(idx) sudah \(fmt(cur)); "
+                continue
+            }
+            let rc = writeFactorRC(&target, attrSet, idx, base)
+            let back = readFactor(&target, attrSet, idx)
+            if !(rc == 0 && back != nil && abs((back ?? 0) - base) <= tol) { ok = false }
+            detail += "F\(idx)->\(fmt(base)) rc=\(rc) back=\(fmt(back)); "
         }
         return (ok, detail)
     }
@@ -1075,15 +1237,21 @@ final class CheatController: ObservableObject {
     }
 
     private func ensureDamageExtraCaptured(_ target: inout pa_target_t, attrSet: UInt64) -> (Bool, String) {
-        if gBaseDamageExtraAttrSet == attrSet {
-            if gBaseDamageExtraAttrs.isEmpty {
-                return (true, "cached element none active")
-            }
-            return (true, "cached \(extraAttrSummary(gBaseDamageExtraAttrs))")
+        var detail = ""
+        if gBaseDamageExtraAttrSet != attrSet {
+            gDamageExtraApplied = false
+            let cap = captureDamageExtraAttrs(&target, attrSet: attrSet)
+            detail = "capture " + cap.1
+            if !cap.0 { return (false, detail) }
         }
-        gDamageExtraApplied = false
-        let cap = captureDamageExtraAttrs(&target, attrSet: attrSet)
-        return (cap.0, "capture " + cap.1)
+        if gBaseExtraFactorAttrSet != attrSet {
+            let fcap = captureExtraFactorBase(&target, attrSet: attrSet)
+            detail += " | factor " + fcap.1
+        }
+        if detail.isEmpty {
+            detail = gBaseDamageExtraAttrs.isEmpty ? "cached element none active" : "cached \(extraAttrSummary(gBaseDamageExtraAttrs))"
+        }
+        return (true, detail)
     }
 
     private func prepareDamageLayers(_ target: inout pa_target_t, pawn: UInt64, primaryAttrSet: UInt64) -> String {
@@ -1111,6 +1279,13 @@ final class CheatController: ObservableObject {
         } else {
             ok = false
             detail += "primaryExtra SKIP base tidak ada"
+        }
+        if gBaseExtraFactorAttrSet == attrSet, !gBaseExtraFactors.isEmpty {
+            let fx = writeScaledExtraFactors(&target, attrSet: attrSet, extraFactor: extraFactor)
+            if !fx.0 { ok = false }
+            detail += " | extraFactor[\(fx.0 ? "OK" : "GAGAL")] \(fx.1)"
+        } else {
+            detail += " | extraFactor none"
         }
         var dead: [UInt64] = []
         for (addr, st) in gSecondaryAttrBases {
@@ -1148,6 +1323,11 @@ final class CheatController: ObservableObject {
         } else {
             detail += "primaryExtra skip (base tidak ada / attrSet beda); "
         }
+        if gBaseExtraFactorAttrSet == attrSet, !gBaseExtraFactors.isEmpty {
+            let fx = restoreExtraFactors(&target, attrSet: attrSet)
+            if !fx.0 { ok = false }
+            detail += " | extraFactor[\(fx.0 ? "OK" : "GAGAL")] \(fx.1)"
+        }
         for (addr, st) in gSecondaryAttrBases {
             if !secondaryAttrAlive(&target, addr) {
                 detail += " | sec[\(st.tag)] \(hex(addr)) mati/invalid -> skip restore"
@@ -1163,6 +1343,8 @@ final class CheatController: ObservableObject {
     private func clearDamageLayerState() {
         gBaseDamageExtraAttrs = [:]
         gBaseDamageExtraAttrSet = 0
+        gBaseExtraFactors = [:]
+        gBaseExtraFactorAttrSet = 0
         gDamageExtraApplied = false
         gExtraFactorBudget = 1
         gDamageAttrScanAttrSet = 0
@@ -1666,6 +1848,14 @@ final class CheatController: ObservableObject {
     }
 
     private func captureDamageBase(_ target: inout pa_target_t, attrSet: UInt64, snapshot: UInt64) {
+        // Kalau attrSet pointer sama dan base sudah tersimpan, jangan recapture:
+        // nilainya mungkin sudah discale cheat dan malah jadi base baru (inflate).
+        if gBaseAttackFactorAttrSet == attrSet,
+           gBaseAttack > 0,
+           gBaseAttackFactors.count == attackFactorIndices.count,
+           gBaseAttackFactorsRaw.count == attackFactorIndices.count {
+            return
+        }
         _ = captureAttackFactorBase(&target, attrSet: attrSet)
         guard let atk = readAttr(&target, attrSet, slotAttack), atk > 0 else {
             gBaseAttack = 0
@@ -1824,6 +2014,7 @@ final class CheatController: ObservableObject {
             // Perilaku health dari commit ab4b9fe: Health[241] selalu diisi
             // MaxHealth[3] (tetap 100), tidak diubah jadi 9999999. Flags
             // Invincible bikin player tidak mati walau kena hit raksasa.
+            ensureHealthOriginals(&target, attrSet: attrSet)
             var flagNow: UInt8 = 0
             let rcReadFlag = pr_read_buf(&target, pawn + 0x260, &flagNow, 1)
             if rcReadFlag != 0 || flagNow != 1 {
@@ -1838,6 +2029,10 @@ final class CheatController: ObservableObject {
                 // CurHealth[472] adalah current health runtime yang dipakai UI/death.
                 // Ikut di-pin supaya bar tidak sempat kosong walau Health[241] sudah 100.
                 if writePinnedAttr(&target, attrSet, slotCurHealth, maxH) != 0 { writeFailed = true }
+                // Regen tinggi bikin HP yang sempat dikurangi game langsung
+                // balik penuh dalam frame yang sama (bar tidak sempat turun).
+                if writePinnedAttr(&target, attrSet, slotHealthRegen, 100_000) != 0 { writeFailed = true }
+                if writePinnedAttr(&target, attrSet, slotRedHealthRestore, 100_000) != 0 { writeFailed = true }
             } else {
                 writeFailed = true
             }
@@ -1846,6 +2041,7 @@ final class CheatController: ObservableObject {
         if unlimitedStaminaEnabled {
             // Tampilan stamina tetap normal (100/100): current selalu
             // disamakan ke max, max-nya tidak diubah jadi 9999.
+            ensureStaminaOriginals(&target, attrSet: attrSet)
             let maxSta: Float
             if let v = readAttr(&target, attrSet, slotStaminaMax), v.isFinite, v > 0 {
                 maxSta = v
@@ -1853,6 +2049,7 @@ final class CheatController: ObservableObject {
                 maxSta = 100
             }
             if writePinnedAttr(&target, attrSet, slotStamina, maxSta) != 0 { writeFailed = true }
+            if writePinnedAttr(&target, attrSet, slotStaminaForReplication, maxSta) != 0 { writeFailed = true }
             // CurStamina[477]/MaxStamina[541] adalah pasangan runtime UI.
             // Kalau MaxStamina belum terisi, pakai StaminaMax[240].
             let curMax: Float
@@ -1862,12 +2059,25 @@ final class CheatController: ObservableObject {
                 curMax = maxSta
             }
             if writePinnedAttr(&target, attrSet, slotCurStamina, curMax) != 0 { writeFailed = true }
+            if let flyMax = readAttr(&target, attrSet, slotMaxFlyStamina), flyMax.isFinite, flyMax > 0 {
+                if writePinnedAttr(&target, attrSet, slotCurFlyStamina, flyMax) != 0 { writeFailed = true }
+            }
+            // Nolkan konsumsi stamina + regen tinggi supaya game sendiri
+            // tidak sempat mengurangi stamina walau di antara tick.
+            if writePinnedAttr(&target, attrSet, slotStaminaConsumption, 0) != 0 { writeFailed = true }
+            if writePinnedAttr(&target, attrSet, slotStaminaRegen, 100_000) != 0 { writeFailed = true }
         }
 
         if unlimitedEnergyEnabled {
+            ensureEnergyOriginals(&target, attrSet: attrSet)
             for pair in energyPairs {
                 guard let maxV = readAttr(&target, attrSet, pair.max), maxV.isFinite, maxV > 0 else { continue }
                 if writePinnedAttr(&target, attrSet, pair.cur, maxV) != 0 { writeFailed = true }
+            }
+            // Recharge tinggi supaya energy yang kepakai action langsung
+            // kembali penuh dalam frame yang sama.
+            for slot in energyRechargeSlots {
+                if writePinnedAttr(&target, attrSet, slot, 100_000) != 0 { writeFailed = true }
             }
         }
 
@@ -1916,15 +2126,14 @@ final class CheatController: ObservableObject {
         }
 
         if writeFailed {
-            // Pointer lama kemungkinan sudah tidak valid (loading/endhunt).
-            // Paksa resolve ulang pawn/attrSet di tick berikutnya.
-            lastAttrSet = 0
-            pendingPawn = 0
-            pendingAttrSet = 0
-            pendingSinceNs = 0
+            // Jangan reset lastAttrSet/pending di sini: write gagal sesaat
+            // bukan berarti pointer berubah. Reset bikin capture base ulang
+            // dan nilai yang sudah discale terbaca sebagai base (inflate).
+            // Tick berikutnya tetap resolve fresh; kalau pointer benar-benar
+            // pindah, jalur pawnChanged yang akan reacquire base.
             gDamageParam = 0
             gAttackComp = 0
-            logApplyErrorOnce("write cheat gagal saat transisi; tunggu reacquire pawn/attrSet")
+            logApplyErrorOnce("write cheat gagal sesaat; retry tick berikutnya tanpa reset base")
         }
     }
 
@@ -2031,7 +2240,7 @@ final class CheatController: ObservableObject {
         }
         // Fallback setelah loading: scan pointer fields di pawn buat cari
         // attrSet baru (langsung atau lewat komponen +0xD8). Throttle 100ms
-        // supaya timer 50ms tidak scan terus saat game transisi.
+        // supaya timer 16ms tidak scan terus saat game transisi.
         if allowScan {
             lastAttrScanNs = DispatchTime.now().uptimeNanoseconds
             let scanned = scanPawnForAttrSet(&target, pawn: pawn)
@@ -2224,6 +2433,7 @@ final class CheatController: ObservableObject {
         lines.append("step4 baca Pawn+0x260=\(current) rc=\(rcRead)")
 
         if turningOn {
+            ensureHealthOriginals(&target, attrSet: attrSet)
             let invOld = readAttr(&target, attrSet, slotInvincible)
             let isInvOld = readAttr(&target, attrSet, slotIsInvincible)
             let maxH = readAttr(&target, attrSet, slotMaxHealth)
@@ -2265,8 +2475,13 @@ final class CheatController: ObservableObject {
             lastAttrSet = attrSet
             let healthTol = max(0.01, abs(targetHealth) * 0.005)
             let ok = rcFlag == 0 && flagBack == 1 && rcInv == 0 && rcIs == 0 && (backInv ?? 0) > 0 && (backIs ?? 0) > 0 && targetHealth > 0 && rcHealth == 0 && backHealth != nil && abs((backHealth ?? 0) - targetHealth) <= healthTol && rcRed == 0 && backRed != nil && abs((backRed ?? 0) - targetHealth) <= healthTol && rcCurH == 0 && backCurH != nil && abs((backCurH ?? 0) - targetHealth) <= healthTol
-            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Invincible ON (Pawn+0x260=1, Invincible[215]/IsInvincible[533]=1, Health[241]/RedHealth[242]/CurHealth[472]=MaxHealth[3]=\(fmt(targetHealth)) tiap 50ms, tampilan tetap 100, tidak mati)")
+            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Invincible ON (Pawn+0x260=1, Invincible[215]/IsInvincible[533]=1, Health[241]/RedHealth[242]/CurHealth[472]=MaxHealth[3]=\(fmt(targetHealth)) tiap 16ms, tampilan tetap 100, tidak mati)")
         } else {
+            if healthOrigAttrSet == attrSet {
+                if let o = healthRegenOriginal { writeAttr(&target, attrSet, slotHealthRegen, o) }
+                if let o = redHealthRestoreOriginal { writeAttr(&target, attrSet, slotRedHealthRestore, o) }
+            }
+            healthOrigAttrSet = 0
             if let o = invincibleAttrOriginal {
                 writeAttr(&target, attrSet, slotInvincible, o)
             } else {
@@ -2341,10 +2556,17 @@ final class CheatController: ObservableObject {
         lines.append("step4 baca awal Stamina[322]=\(fmt(cur)) StaminaMax[240]=\(fmt(maxV)) CurStamina[477]=\(fmt(curRuntime)) MaxStamina[541]=\(fmt(maxRuntime)) target tampilan=\(fmt(targetSta))/\(fmt(targetCurSta))")
 
         if turningOn {
+            ensureStaminaOriginals(&target, attrSet: attrSet)
             let rcSta = writeAttrRC(&target, attrSet, slotStamina, targetSta)
             let backSta = readAttr(&target, attrSet, slotStamina)
             let rcCur = writeAttrRC(&target, attrSet, slotCurStamina, targetCurSta)
             let backCur = readAttr(&target, attrSet, slotCurStamina)
+            _ = writeAttrRC(&target, attrSet, slotStaminaForReplication, targetSta)
+            _ = writeAttrRC(&target, attrSet, slotStaminaConsumption, 0)
+            _ = writeAttrRC(&target, attrSet, slotStaminaRegen, 100_000)
+            if let flyMax = readAttr(&target, attrSet, slotMaxFlyStamina), flyMax.isFinite, flyMax > 0 {
+                _ = writeAttrRC(&target, attrSet, slotCurFlyStamina, flyMax)
+            }
             lines.append("step5 tulis Stamina[322]=\(fmt(targetSta)) rc=\(rcSta) readback=\(fmt(backSta)); CurStamina[477]=\(fmt(targetCurSta)) rc=\(rcCur) readback=\(fmt(backCur)) (max tidak diubah)")
             unlimitedStaminaEnabled = true
             lastPawn = pawn
@@ -2352,10 +2574,15 @@ final class CheatController: ObservableObject {
             let tolSta = max(0.01, abs(targetSta) * 0.005)
             let tolCur = max(0.01, abs(targetCurSta) * 0.005)
             let ok = rcSta == 0 && backSta != nil && abs((backSta ?? 0) - targetSta) <= tolSta && rcCur == 0 && backCur != nil && abs((backCur ?? 0) - targetCurSta) <= tolCur
-            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Stamina Tak Habis ON (Stamina[322]/CurStamina[477]=\(fmt(targetSta))/\(fmt(targetCurSta)) tiap 50ms, tampilan tetap normal)")
+            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Stamina Tak Habis ON (Stamina[322]/CurStamina[477]=\(fmt(targetSta))/\(fmt(targetCurSta)) tiap 16ms, tampilan tetap normal)")
         } else {
+            if staminaOrigAttrSet == attrSet {
+                if let o = staminaConsumptionOriginal { writeAttr(&target, attrSet, slotStaminaConsumption, o) }
+                if let o = staminaRegenOriginal { writeAttr(&target, attrSet, slotStaminaRegen, o) }
+            }
+            staminaOrigAttrSet = 0
             unlimitedStaminaEnabled = false
-            lines.append("step5 timer 50ms dihentikan; Stamina kembali dikelola game")
+            lines.append("step5 timer 16ms dihentikan; Stamina kembali dikelola game")
             lines.append("RESULT: BERHASIL - Stamina Tak Habis OFF")
         }
         setStatus(lines.joined(separator: "\n"))
@@ -2398,6 +2625,10 @@ final class CheatController: ObservableObject {
 
         lines.append("step4 scan energy current/max di attrSet utama")
         if turningOn {
+            ensureEnergyOriginals(&target, attrSet: attrSet)
+            for slot in energyRechargeSlots {
+                _ = writeAttrRC(&target, attrSet, slot, 100_000)
+            }
             var wrote = 0
             var skipped = 0
             var failed = 0
@@ -2420,10 +2651,16 @@ final class CheatController: ObservableObject {
             lastPawn = pawn
             lastAttrSet = attrSet
             let ok = failed == 0 && wrote > 0
-            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Energy ON (wrote=\(wrote) skip=\(skipped) gagal=\(failed); current=max tiap 50ms)")
+            lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Energy ON (wrote=\(wrote) skip=\(skipped) gagal=\(failed); current=max tiap 16ms)")
         } else {
+            if energyOrigAttrSet == attrSet {
+                for slot in energyRechargeSlots {
+                    if let o = energyRechargeOriginals[slot] { writeAttr(&target, attrSet, slot, o) }
+                }
+            }
+            energyOrigAttrSet = 0
             unlimitedEnergyEnabled = false
-            lines.append("step5 timer 50ms dihentikan; Energy kembali dikelola game")
+            lines.append("step5 timer 16ms dihentikan; Energy kembali dikelola game")
             lines.append("RESULT: BERHASIL - Energy OFF")
         }
         setStatus(lines.joined(separator: "\n"))
@@ -2505,19 +2742,14 @@ final class CheatController: ObservableObject {
         lines.append("step6c tulis layer element x\(fmt(elementFactor)): \(layerWrite.0 ? "OK" : "GAGAL") \(layerWrite.1)")
 
         lastPawn = pawn
-        if rcAttr == 0 && factorWrite.0 && layerWrite.0 {
-            lastAttrSet = attrSet
-        } else {
-            lastAttrSet = 0
-            pendingPawn = 0
-            pendingAttrSet = 0
-            pendingSinceNs = 0
-            lines.append("step6b write gagal; timer akan reacquire pawn/attrSet")
+        lastAttrSet = attrSet
+        if !(rcAttr == 0 && factorWrite.0 && layerWrite.0) {
+            lines.append("step6b write gagal sesaat; timer akan reassert tanpa reset base")
         }
         let tol = max(1.0, targetAttack * 0.05)
         let attrOk = rcAttr == 0 && backAttr != nil && abs((backAttr ?? 0) - targetAttack) <= tol
         let ok = attrOk && factorWrite.0 && layerWrite.0
-        lines.append("step7 timer 50ms reassert factor array + attrSet Attack[1]=base x scale \(fmt(scale)) (cap \(fmt(attackCapNow))) + element x\(fmt(elementFactor))")
+        lines.append("step7 timer 16ms reassert factor array + attrSet Attack[1]=base x scale \(fmt(scale)) (cap \(fmt(attackCapNow))) + element x\(fmt(elementFactor))")
         lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(newMultiplier) ON (Attack[1] \(fmt(gBaseAttack)) -> \(fmt(targetAttack)), factor + element attr utama ikut discale, cap <= \(fmt(maxDamageValue)))")
         setStatus(lines.joined(separator: "\n"))
     }
@@ -2623,7 +2855,7 @@ final class CheatController: ObservableObject {
             let tol = max(1.0, scaledAtk * 0.05)
             let attrOk = rcAttr == 0 && backAttr != nil && abs((backAttr ?? 0) - scaledAtk) <= tol
             let ok = attrOk && factorWrite.0 && layerWrite.0
-            lines.append("step9 timer 50ms akan reassert factor array basis/bonus + attrSet Attack[1]=base x scale \(fmt(scale)) (cap \(fmt(attackCapNow))) + element x\(fmt(elementFactor)) (tanpa scan attrSet kedua)")
+            lines.append("step9 timer 16ms akan reassert factor array basis/bonus + attrSet Attack[1]=base x scale \(fmt(scale)) (cap \(fmt(attackCapNow))) + element x\(fmt(elementFactor)) (tanpa scan attrSet kedua)")
             lines.append("RESULT: \(ok ? "BERHASIL" : "GAGAL") - Damage x\(multiplier) ON (factor combat + Attack[1] \(fmt(atk)) -> \(fmt(scaledAtk)) + element attr utama, cap <= \(fmt(maxDamageValue)))")
         } else {
             let baseAtk = gBaseAttack > 0 ? gBaseAttack : (atk ?? 0)
